@@ -274,6 +274,10 @@ def main():
 
     counters = ROOT.TH1D("counters", "event counters", 6, 0, 6)
     counters.SetDirectory(0)
+    sigx_sum = ROOT.TH1D("sigx_sum", "sum of extrapolation sigma^2 [cm^2] per (system, plane)", 64, 0, 64)
+    sigx_n = ROOT.TH1D("sigx_n", "hits per (system, plane) with a sigma", 64, 0, 64)
+    sigx_sum.SetDirectory(0)
+    sigx_n.SetDirectory(0)
     for i, lab in enumerate(["events", "passed_veto_scifi1", "with_qualified_track",
                              "valid_DS_ref", "valid_SF_ref", "hits_filled"], 1):
         counters.GetXaxis().SetBinLabel(i, lab)
@@ -301,6 +305,27 @@ def main():
         pos, mom = track["pos"], track["mom"]
         lam = (zEx - pos.z()) / mom.z()
         return pos.x() + lam * mom.x(), pos.y() + lam * mom.y()
+
+    def extrapolation_sigma(track, zEx):
+        """1-sigma uncertainty (sx, sy) [cm] of the straight-line extrapolation to plane z=zEx from the
+        fitted-state covariance (x, y, z, px, py, pz); multiple scattering in between is not included."""
+        C = track.get("cov6")
+        if C is None:
+            m = track["state"].get6DCov()
+            C = track["cov6"] = np.array([[m(i, j) for j in range(6)] for i in range(6)])
+        pos, mom = track["pos"], track["mom"]
+        pz = mom.z()
+        dz = zEx - pos.z()
+        tx, ty = mom.x() / pz, mom.y() / pz
+        jx = np.array([1.0, 0.0, -tx, dz / pz, 0.0, -dz * tx / pz])
+        jy = np.array([0.0, 1.0, -ty, 0.0, dz / pz, -dz * ty / pz])
+        return float(np.sqrt(max(jx @ C @ jx, 0.0))), float(np.sqrt(max(jy @ C @ jy, 0.0)))
+
+    def sigx_index(key):
+        """Bin of the sigma accumulators: Veto 10+p, US 20+p, DS 30+2*p+(0 hor, 1 ver)."""
+        if key[0] == 3:
+            return 30 + 2 * key[1] + (1 if key[2] == "ver" else 0)
+        return key[0] * 10 + key[1]
 
     n_total = M.GetEntries()
     n_process = min(max_ev, n_total) if max_ev > 0 else n_total
@@ -340,7 +365,7 @@ def main():
             if mom.z() == 0 or abs(mom.x() / mom.z()) >= 0.1 or abs(mom.y() / mom.z()) >= 0.1:
                 continue
             ttype = trk.getTrackType() if hasattr(trk, "getTrackType") else trk.GetUniqueID()
-            info = {"chi2ndf": chi2ndf, "track": trk, "pos": fst.getPos(), "mom": mom}
+            info = {"chi2ndf": chi2ndf, "track": trk, "pos": fst.getPos(), "mom": mom, "state": fst}
             if ttype == 3:
                 ds_tracks.append(info)
             elif ttype == 1:
@@ -377,7 +402,7 @@ def main():
                     except ValueError:
                         continue
                     if passes_fiducial(d, xEx, yEx):
-                        expected[(2, pl)] = (d, xEx)
+                        expected[(2, pl)] = (d, xEx, extrapolation_sigma(best_ds, zEx)[0])
             for (st, ori), zEx in ds_z.items():
                 xEx, yEx = extrapolate(best_ds, zEx)
                 node = find_node(xEx, yEx, zEx)
@@ -388,7 +413,8 @@ def main():
                     except ValueError:
                         continue
                     if passes_fiducial(d, xEx, yEx):
-                        expected[(3, st, ori)] = (d, xEx if ori == "hor" else yEx)
+                        sx, sy = extrapolation_sigma(best_ds, zEx)
+                        expected[(3, st, ori)] = (d, xEx if ori == "hor" else yEx, sx if ori == "hor" else sy)
         if best_sf:
             for pl, zEx in veto_z.items():
                 xEx, yEx = extrapolate(best_sf, zEx)
@@ -399,7 +425,8 @@ def main():
                     except ValueError:
                         continue
                     if passes_fiducial(d, xEx, yEx):
-                        expected[(1, pl)] = (d, yEx if pl >= 2 else xEx)
+                        sx, sy = extrapolation_sigma(best_sf, zEx)
+                        expected[(1, pl)] = (d, yEx if pl >= 2 else xEx, sy if pl >= 2 else sx)
 
         for hit in event.Digi_MuFilterHits:
             if not hit.isValid():
@@ -416,6 +443,8 @@ def main():
             if exp is None or exp[0] != det_id:
                 continue
             pos_pred = exp[1]
+            sigx_sum.Fill(sigx_index(key) + 0.5, exp[2] ** 2)
+            sigx_n.Fill(sigx_index(key) + 0.5)
             signals = dict(hit.GetAllSignals())
             for sipm, clock in hit.GetAllTimes():
                 if sipm < 0 or sipm > 15:
@@ -454,6 +483,8 @@ def main():
         h.Write(f"dt-{ref}", ROOT.TObject.kOverwrite)
     get_dir(out, "meta").cd()
     counters.Write("counters", ROOT.TObject.kOverwrite)
+    sigx_sum.Write("sigx_sum", ROOT.TObject.kOverwrite)
+    sigx_n.Write("sigx_n", ROOT.TObject.kOverwrite)
     out.Close()
     n_ch = len({(d, s) for d, s, _ in hists})
     print(f" ~ Run {run_nr} partition {args.partition} complete: {n_ch} SiPMs, {n_filled:,} hits filled "

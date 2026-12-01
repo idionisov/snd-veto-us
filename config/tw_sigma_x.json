@@ -1,0 +1,9 @@
+{
+  "_comment": "1-sigma straight-line extrapolation uncertainty [cm] of the track at the bar plane (rms over hits, from the fitted-state covariance; multiple scattering not included). Measured with scripts/tw_cscint_fill.py on run 6640 partition 3 (30k events). Used by scripts/fit_tw_cscint.py when the merged histogram file has no meta/sigx_* (which takes priority).",
+  "Veto/Plane0": 0.038, "Veto/Plane1": 0.035,
+  "US/Plane0": 0.963, "US/Plane1": 0.821, "US/Plane2": 0.679, "US/Plane3": 0.539, "US/Plane4": 0.401,
+  "DS/Plane0/H": 0.273, "DS/Plane0/V": 0.261,
+  "DS/Plane1/H": 0.168, "DS/Plane1/V": 0.173,
+  "DS/Plane2/H": 0.180, "DS/Plane2/V": 0.287,
+  "DS/Plane3/V": 0.348
+}

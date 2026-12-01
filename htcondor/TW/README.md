@@ -29,7 +29,13 @@ cd /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW
 
 ./submit_merge.sh                     # hadd per run; add --delete-parts to free EOS space
 ./submit_fit.sh                       # only runs whose merged file exists; -B 200, --extra "--unweighted"
+
+# refit existing merged runs with the current fit (fits are overwritten; old ones are in fits_v1_nocurv/)
+./submit_fit.sh args_runs_refit.txt -f
 ```
+
+A fit job takes about 2–5 h on 8 cores (≈ 2400 histograms, B = 100). If the workday flavour (8 h) is too tight
+on a loaded node, add `--flavour tomorrow`.
 
 `--delete-parts` removes a run's partition files only if all expected partitions were present
 and the merged event counter equals the sum over partitions.
@@ -39,6 +45,7 @@ and the merged event counter equals the sum over partitions.
 ```
 <system>/Plane<p>/Bar<b>_<H|V>/<sipm><side>/dt-DS, dt-SF     (TH3F: x = position, y = QDC, z = raw dt)
 meta/counters                                                 (events, selections, hits filled)
+meta/sigx_sum, meta/sigx_n                                    (sum of extrapolation sigma² and hit count per plane; since the σ_x update)
 ```
 Side: `L`/`R` for horizontal bars (US and Veto: SiPM < 8 → L; DS: SiPM 0 → L, 1 → R), `T` for
 vertical bars (read out on top). Examples: `24007_6` → `US/Plane4/Bar7_H/6L`,
@@ -57,7 +64,10 @@ from a *qualified* DS track. The old code fell back to any DS track.
 
 Peak of raw Δt in each (position, QDC) cell:
 
-$$\mu(x,Q) = a + m\,(x-x_0) + \frac{\alpha}{Q-Q_0} + \gamma Q,\qquad c_\mathrm{scint} = \pm 1/m$$
+$$\mu(x,Q) = a + m\,(x-x_0) + q_2\,(x-x_0)^2 + \frac{\alpha}{Q-Q_0} + \gamma Q,\qquad c_\mathrm{scint} = \pm 1/m$$
+
+c is the slope at x₀, the centre of the fit range. The curvature term (`--no-curvature` removes it) takes out a
+QDC-independent bend of Δt(x), which dominates χ² for the Veto. Version 1 of the fit (no q₂) is kept in `fits_v1_nocurv/`.
 
 This is the time-walk form of `fit_timewalk.py` with β fixed to 1: α/(βQ−Q₀) depends only on
 α/β and Q₀/β. The JSON stores `alpha`, `beta = 1`, `qdc0`, `gamma`, `t0`, so
@@ -69,9 +79,16 @@ This is the time-walk form of `fit_timewalk.py` with β fixed to 1: α/(βQ−Q�
 - **Surface fit:** Q₀ is profiled on a grid; for fixed Q₀ the model is linear and solved exactly
   (no starting values). The 1/(Q−Q₀) term is averaged over each QDC bin. Cells are weighted by
   their bootstrap variance (`--unweighted` for equal weights).
+- **Track extrapolation uncertainty σ_x:** position is the DS (or SciFi, for the Veto) track extrapolated to the bar plane.
+  σ_x is the propagated fitted-track covariance (multiple scattering not included): US0 0.96 cm, US1 0.82, US2 0.68, US3 0.54,
+  US4 0.40; DS 0.17–0.35; Veto 0.04. The fit replaces the bin centre by E[x_true | x_meas] and E[x_true² | x_meas]
+  (Gaussian σ_x, prior = measured density), which removes the slope bias at the edges of the illuminated range. In toys
+  with 1 cm smearing this reduces the bias of c from +0.055 to +0.010 cm/ns. σ_x comes from `meta/sigx_*` of the file
+  (new fills) or else from `config/tw_sigma_x.json`; `--no-xres` switches it off. The systematic `x_resolution`
+  varies σ_x → 0 and 2σ_x.
 - **Statistical errors:** Poisson bootstrap of the 3D histogram (default 100 replicas), full chain.
 - **Systematics on c:** `peak_window` (k = 1.0, 2.0), `fit_weighting`, `fit_range` (central 60 %),
-  `q_range` (QDC ≥ 4 only). Each is evaluated on the same replicas, Barlow-corrected, and the
+  `q_range` (QDC ≥ 4 only), `x_resolution` (σ_x → 0, 2σ_x). Each is evaluated on the same replicas, Barlow-corrected, and the
   sources are added in quadrature.
 
 Diagnostics in the JSON, per SiPM and reference:

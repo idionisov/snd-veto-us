@@ -82,9 +82,13 @@ DEFAULTS = dict(
     tw_q_points=(1.5, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0),
     with_2d=True,
     n_boot_2d=100,
+    curvature=True,            # add q2 (x - x0)^2 to the surface (QDC-independent curvature of dt(x))
+    sigma_x=None,              # track extrapolation uncertainty [cm] of this SiPM's plane; None = ignore
+    x_res_variations=(0.0, 2.0),   # sigma_x multipliers for the "x_resolution" systematic
 )
 
-SYST_GROUPS = {"peak_window": "estimator", "fit_weighting": "model", "fit_range": "model", "q_range": "model"}
+SYST_GROUPS = {"peak_window": "estimator", "fit_weighting": "model", "fit_range": "model", "q_range": "model",
+               "x_resolution": "model"}
 
 
 # ----------------------------------------------------------------------------------------
@@ -95,27 +99,33 @@ def _bin_avg_inv(ql, qh, qp):
     return np.log((qh[None, :] - qp[:, None]) / (ql[None, :] - qp[:, None])) / (qh - ql)[None, :]
 
 
-def fit_surface(X, ql, qh, Y, w, eta_grid):
+def fit_surface(X, ql, qh, Y, w, eta_grid, X2=None, curv=True, x0=None):
     """
-    Fit mu = a + m (x - x0) + A <1/(Q-Qp)>_bin + gamma Q_centre to every row of Y (M, P).
+    Fit mu = a + m (x - x0) [+ q2 (x - x0)^2] + A <1/(Q-Qp)>_bin + gamma Q_centre to every row of Y (M, P).
+    X, X2 are the (effective) regressors E[x] and E[x^2] of every cell (X2 = X^2 when the position is exact).
     NaN entries of Y are ignored. Qp = min(ql) - exp(eta), eta profiled on eta_grid.
     """
     M, P = Y.shape
-    x0 = float(X.mean())
+    x0 = float(X.mean()) if x0 is None else float(x0)       # c is the slope at x0 (centre of the fit range)
     Xc = X - x0
+    X2 = X * X if X2 is None else X2
+    X2c = X2 - 2.0 * x0 * X + x0 * x0                  # E[(x - x0)^2]
+    K = 5 if curv else 4
     qc = 0.5 * (ql + qh)
     q_floor = float(ql.min())
     Wm = np.where(np.isfinite(Y), w[None, :], 0.0)
     Yz = np.nan_to_num(Y)
-    eye = np.eye(4)
+    eye = np.eye(K)
 
     def solve(qp):
         g = _bin_avg_inv(ql, qh, qp)
-        F = np.empty((M, P, 4))
+        F = np.empty((M, P, K))
         F[..., 0] = 1.0
         F[..., 1] = Xc[None, :]
         F[..., 2] = g
         F[..., 3] = qc[None, :]
+        if curv:
+            F[..., 4] = X2c[None, :]
         WF = Wm[..., None] * F
         A = np.matmul(WF.transpose(0, 2, 1), F)
         b = np.matmul(WF.transpose(0, 2, 1), Yz[..., None])[..., 0]
@@ -141,8 +151,41 @@ def fit_surface(X, ql, qh, Y, w, eta_grid):
     eta = np.where(at_bound, etas[ib], eta)
     qp = q_floor - np.exp(eta)
     beta, chi2 = solve(qp)
-    return {"a": beta[:, 0], "m": beta[:, 1], "A": beta[:, 2], "gamma": beta[:, 3], "qp": qp,
-            "chi2": chi2, "ndf": (Wm > 0).sum(1) - 5, "x0": x0, "at_boundary": at_bound}
+    return {"a": beta[:, 0], "m": beta[:, 1], "A": beta[:, 2], "gamma": beta[:, 3],
+            "q2": beta[:, 4] if curv else np.zeros(M), "qp": qp,
+            "chi2": chi2, "ndf": (Wm > 0).sum(1) - K - 1, "x0": x0, "at_boundary": at_bound}
+
+
+try:
+    from scipy.special import ndtr as _ndtr
+except Exception:                                       # pragma: no cover
+    from math import erf
+    _ndtr = np.vectorize(lambda z: 0.5 * (1.0 + erf(z / np.sqrt(2.0))))
+
+
+def x_effective(xe, marg, sigma, grid_step=0.1):
+    """
+    Effective regressors of every measured-position bin when the position has Gaussian error sigma [cm].
+    E[x_true | bin] and E[x_true^2 | bin] with prior = measured position density `marg` (counts per bin of
+    edges xe) and P(bin | x_true) = Phi((hi - x_true)/sigma) - Phi((lo - x_true)/sigma).
+    sigma -> 0 gives the bin-integrated density weighting without resolution. Returns (E1, E2) per bin.
+    """
+    xe = np.asarray(xe, float)
+    nb = len(xe) - 1
+    xt = np.arange(xe[0] - 6.0 * max(sigma, 0.0) - 0.5, xe[-1] + 6.0 * max(sigma, 0.0) + 0.5, grid_step) + 0.5 * grid_step
+    ib = np.clip(np.searchsorted(xe, xt, side="right") - 1, 0, nb - 1)
+    inside = (xt >= xe[0]) & (xt < xe[-1])
+    rho = np.where(inside, np.asarray(marg, float)[ib] / np.diff(xe)[ib], 0.0)
+    sg = max(sigma, 1e-3)
+    E1, E2 = np.empty(nb), np.empty(nb)
+    for i in range(nb):
+        p = rho * (_ndtr((xe[i + 1] - xt) / sg) - _ndtr((xe[i] - xt) / sg))
+        tot = p.sum()
+        if tot <= 0:
+            E1[i], E2[i] = 0.5 * (xe[i] + xe[i + 1]), (0.5 * (xe[i] + xe[i + 1])) ** 2
+        else:
+            E1[i], E2[i] = (p * xt).sum() / tot, (p * xt * xt).sum() / tot
+    return E1, E2
 
 
 def tw_value(fit, q):
@@ -191,28 +234,46 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
     ok = np.all([np.isfinite(s) & (s > 0) for s in sig.values()], axis=0)
     X, IQ, QL, QH = X[keep][ok], IQ[keep][ok], QL[keep][ok], QH[keep][ok]
     Y = {n: v[:, ok] for n, v in Y.items()}
+    # effective position regressors (track extrapolation uncertainty)
+    sx = cfg.get("sigma_x")
+    curv = bool(cfg.get("curvature", True))
+    ibin = np.clip(np.round((X - xc[0]) / (xe[1] - xe[0])).astype(int), 0, len(xc) - 1)
+    if sx is None:
+        Xe_, X2e_ = X, X * X
+    else:
+        marg = H3.sum(axis=(1, 2))
+        E1, E2 = x_effective(xe, marg, sx)
+        Xe_, X2e_ = E1[ibin], E2[ibin]
+    x_alt = {}
+    if sx is not None:
+        marg = H3.sum(axis=(1, 2))
+        for f in cfg.get("x_res_variations", ()):
+            E1, E2 = x_effective(xe, marg, f * sx)
+            x_alt[f"x_res{f:g}"] = (E1[ibin], E2[ibin])
     sig = {n: v[ok] for n, v in sig.items()}
     if len(X) < cfg["min_cells"] or len(np.unique(IQ)) < cfg["min_qbins"]:
         return None
 
     eta = cfg["eta_grid"]
+    span_c = 0.5 * (fit_min + fit_max)
     wfun = (lambda s: 1.0 / s ** 2) if cfg["weighted"] else (lambda s: np.ones_like(s))
     alt_w = (lambda s: np.ones_like(s)) if cfg["weighted"] else (lambda s: 1.0 / s ** 2)
 
-    fits = {"nominal": fit_surface(X, QL, QH, Y["nominal"], wfun(sig["nominal"]), eta),
-            "fit_weighting": fit_surface(X, QL, QH, Y["nominal"], alt_w(sig["nominal"]), eta)}
+    fits = {"nominal": fit_surface(Xe_, QL, QH, Y["nominal"], wfun(sig["nominal"]), eta, X2e_, curv, x0=span_c),
+            "fit_weighting": fit_surface(Xe_, QL, QH, Y["nominal"], alt_w(sig["nominal"]), eta, X2e_, curv, x0=span_c)}
     for k in cfg["k_variations"]:
         nm = f"window_k{k:g}"
-        fits[nm] = fit_surface(X, QL, QH, Y[nm], wfun(sig[nm]), eta)
-    span_c = 0.5 * (fit_min + fit_max)
+        fits[nm] = fit_surface(Xe_, QL, QH, Y[nm], wfun(sig[nm]), eta, X2e_, curv, x0=span_c)
+    for nm, (e1, e2) in x_alt.items():
+        fits[nm] = fit_surface(e1, QL, QH, Y["nominal"], wfun(sig["nominal"]), eta, e2, curv, x0=span_c)
     inner = np.abs(X - span_c) <= 0.5 * cfg["range_inner_frac"] * (fit_max - fit_min)
     if inner.sum() >= cfg["min_cells"] // 2 and len(np.unique(IQ[inner])) >= cfg["min_qbins"]:
-        fits["fit_range"] = fit_surface(X[inner], QL[inner], QH[inner], Y["nominal"][:, inner],
-                                        wfun(sig["nominal"][inner]), eta)
+        fits["fit_range"] = fit_surface(Xe_[inner], QL[inner], QH[inner], Y["nominal"][:, inner],
+                                        wfun(sig["nominal"][inner]), eta, X2e_[inner], curv, x0=span_c)
     hiq = QL >= cfg["q_min_syst"]
     if (~hiq).any() and hiq.sum() >= cfg["min_cells"] // 2 and len(np.unique(IQ[hiq])) >= cfg["min_qbins"]:
-        fits["q_range"] = fit_surface(X[hiq], QL[hiq], QH[hiq], Y["nominal"][:, hiq],
-                                      wfun(sig["nominal"][hiq]), eta)
+        fits["q_range"] = fit_surface(Xe_[hiq], QL[hiq], QH[hiq], Y["nominal"][:, hiq],
+                                      wfun(sig["nominal"][hiq]), eta, X2e_[hiq], curv, x0=span_c)
 
     with np.errstate(divide="ignore", invalid="ignore"):
         c = {n: side_sign / f["m"] for n, f in fits.items()}
@@ -235,7 +296,7 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
         contrib = float(np.sqrt(max(0.0, shift ** 2 - sstat ** 2))) if np.isfinite(sstat) else abs(shift)
         variations[n] = {"c": float(cv[0]), "shift": shift, "shift_stat": sstat,
                          "significance": shift / sstat if sstat and sstat > 0 else None, "contribution": contrib}
-        src = "peak_window" if n.startswith("window_k") else n
+        src = "peak_window" if n.startswith("window_k") else ("x_resolution" if n.startswith("x_res") else n)
         source[src] = max(source.get(src, 0.0), contrib)
     syst_est = float(np.sqrt(sum(v ** 2 for s, v in source.items() if SYST_GROUPS[s] == "estimator")))
     syst_mod = float(np.sqrt(sum(v ** 2 for s, v in source.items() if SYST_GROUPS[s] == "model")))
@@ -256,7 +317,7 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
         s = IQ == iq
         if s.sum() < cfg["min_xcells_per_q"]:
             continue
-        f = wls_line(X[s], Y["nominal"][:, s], 1.0 / sig["nominal"][s] ** 2)
+        f = wls_line(Xe_[s], Y["nominal"][:, s], 1.0 / sig["nominal"][s] ** 2)
         with np.errstate(divide="ignore", invalid="ignore"):
             cq = side_sign / f["b"]
         err = float(np.nanstd(cq[1:], ddof=1))
@@ -301,6 +362,8 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
         "beta": 1.0,
         "qdc0": float(nom["qp"][0]), "qdc0_err": float(np.nanstd(nom["qp"][1:], ddof=1)),
         "gamma": float(nom["gamma"][0]), "gamma_err": float(np.nanstd(nom["gamma"][1:], ddof=1)),
+        "q2": float(nom["q2"][0]), "q2_err": float(np.nanstd(nom["q2"][1:], ddof=1)),
+        "curvature": curv, "sigma_x": sx,
         "pole_at_grid_boundary": bool(nom["at_boundary"][0]),
         "tw_curve": tw_curve,
         "tw_span": float(span[0]), "tw_span_err": float(np.nanstd(span[1:], ddof=1)),
@@ -334,17 +397,50 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
 # File level
 # ----------------------------------------------------------------------------------------
 _G = {}
+SIGMA_X_JSON = os.path.join(_THIS_DIR, "..", "config", "tw_sigma_x.json")
+
+
+def sigma_x_key(path):
+    """'US/Plane2/Bar5_H/3L' -> 'US/Plane2' ; 'DS/Plane1/Bar8_H/1R' -> 'DS/Plane1/H'."""
+    p = path.split("/")
+    return f"{p[0]}/{p[1]}" + (f"/{p[2].split('_')[1]}" if p[0] == "DS" else "")
+
+
+def load_sigma_x(root_path, json_path=SIGMA_X_JSON):
+    """Per-plane track extrapolation sigma [cm]: config JSON, overridden by meta/sigx_* of the file if present."""
+    table = {}
+    if json_path and os.path.exists(json_path):
+        table = {k: float(v) for k, v in json.load(open(json_path)).items() if not k.startswith("_")}
+    import uproot
+    try:
+        with uproot.open(root_path) as f:
+            s, n = f["meta/sigx_sum"].values(), f["meta/sigx_n"].values()
+        for i in range(64):
+            if n[i] < 500:
+                continue
+            if i < 20:
+                key = f"Veto/Plane{i - 10}"
+            elif i < 30:
+                key = f"US/Plane{i - 20}"
+            else:
+                key = f"DS/Plane{(i - 30) // 2}/{'V' if i % 2 else 'H'}"
+            table[key] = float(np.sqrt(s[i] / n[i]))
+    except Exception:
+        pass
+    return table
 
 
 def _init_worker(root_path, cfg, seed, run_nr, refs, save_points):
     import uproot
-    _G.update(f=uproot.open(root_path), cfg=cfg, seed=seed, run=run_nr, refs=refs, save_points=save_points)
+    _G.update(f=uproot.open(root_path), cfg=cfg, seed=seed, run=run_nr, refs=refs, save_points=save_points,
+              sigx=load_sigma_x(root_path) if cfg.get("use_sigma_x", True) else {})
 
 
 def _process(path):
     f, cfg = _G["f"], _G["cfg"]
     det_id, sipm = parse_channel_path(path)
     subsys, fmin, fmax, side_sign, is_vert = get_channel_config(det_id, sipm)
+    cfg = dict(cfg, sigma_x=_G["sigx"].get(sigma_x_key(path)))
     out = {}
     for ref_i, ref in enumerate(_G["refs"]):
         try:
@@ -421,7 +517,7 @@ def fit_file(root_path, n_jobs=8, cfg=DEFAULTS, seed=12345, refs=("DS", "SF"), c
     results["summary"] = _summary(results, refs)
     results["method"] = {
         "script": "fit_tw_cscint.py", "seed": seed, "run": run_nr, "input": root_path,
-        "model": "mu = a + m (x - x0) + alpha/(Q - qdc0) + gamma Q ; c = side/m",
+        "model": "mu = a + m (x - x0) + q2 (x - x0)^2 + alpha/(Q - qdc0) + gamma Q ; c = side/m (slope at x0)",
         "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in cfg.items() if k != "eta_grid"},
         "elapsed_s": round(time.time() - t0, 1),
     }
@@ -431,7 +527,7 @@ def fit_file(root_path, n_jobs=8, cfg=DEFAULTS, seed=12345, refs=("DS", "SF"), c
 # ----------------------------------------------------------------------------------------
 # Toy-MC closure test
 # ----------------------------------------------------------------------------------------
-def _toy(rng, c_true, A, Qp, gamma, sigma, n_events, att_len=60.0):
+def _toy(rng, c_true, A, Qp, gamma, sigma, n_events, att_len=60.0, q2=0.0, sigma_x=0.0):
     xe = np.arange(-60.0, 0.0 + 1e-9, 2.0)
     qe = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 23, 26, 30, 35, 40,
                    46, 53, 61, 70, 80, 92, 106, 122, 140, 160, 180, 200], float)
@@ -439,14 +535,16 @@ def _toy(rng, c_true, A, Qp, gamma, sigma, n_events, att_len=60.0):
     x = rng.uniform(-56.0, -4.0, n_events)
     dist = x + 60.0                                                 # distance from the SiPM end
     q = rng.lognormal(np.log(12.0), 0.8, n_events) * np.exp(-dist / att_len)   # Landau-like, attenuated
-    t = 4.0 + x / c_true + A / (q - Qp) + gamma * q + rng.normal(0, sigma, n_events)
-    H, _ = np.histogramdd(np.c_[x, q, t], bins=(xe, qe, te))
+    t = 4.0 + x / c_true + q2 * (x + 30.0) ** 2 + A / (q - Qp) + gamma * q + rng.normal(0, sigma, n_events)
+    xm = x + rng.normal(0, sigma_x, n_events) if sigma_x > 0 else x     # measured (extrapolated) position
+    H, _ = np.histogramdd(np.c_[xm, q, t], bins=(xe, qe, te))
     return H, xe, qe, te
 
 
-def selftest(n_toys=20, n_boot=50, seed=1):
-    cfg = dict(DEFAULTS, n_boot=n_boot, n_boot_2d=n_boot)
-    truth = dict(c_true=13.8, A=-2.0, Qp=-0.5, gamma=0.004, sigma=0.4)
+def selftest(n_toys=20, n_boot=50, seed=1, q2=2e-4, sigma_x=1.0, use_sigma=True, curvature=True):
+    cfg = dict(DEFAULTS, n_boot=n_boot, n_boot_2d=n_boot, sigma_x=sigma_x if use_sigma and sigma_x > 0 else None,
+               curvature=curvature)
+    truth = dict(c_true=13.8, A=-2.0, Qp=-0.5, gamma=0.004, sigma=0.4, q2=q2, sigma_x=sigma_x)
     rng = np.random.default_rng(seed)
     print(f"Toy-MC closure: {n_toys} toys, {n_boot} replicas, truth {truth}, 1.5M events/toy\n")
     rows = []
@@ -460,7 +558,7 @@ def selftest(n_toys=20, n_boot=50, seed=1):
     a = np.array(rows)
     c, dc, c2 = a[:, 0], a[:, 1], a[:, 2]
     q_hi = 100.0
-    q_lo = 1.5
+    q_lo = 2.5
     span_true = (truth["A"] / (q_lo - truth["Qp"]) + truth["gamma"] * q_lo) - (truth["A"] / (q_hi - truth["Qp"]) + truth["gamma"] * q_hi)
     print(f"  joint fit  c: mean - true = {c.mean() - truth['c_true']:+.4f} cm/ns "
           f"({(c.mean() - truth['c_true']) / (c.std(ddof=1) / np.sqrt(len(c))):+.2f} sigma_mean); "
@@ -488,6 +586,10 @@ def main():
     ap.add_argument("--min-cell-counts", type=int, default=DEFAULTS["min_cell_counts"])
     ap.add_argument("--unweighted", action="store_true", help="nominal surface fit with equal cell weights")
     ap.add_argument("--no-2d", action="store_true", help="skip the QDC-integrated comparison fit")
+    ap.add_argument("--no-curvature", action="store_true", help="drop the q2 (x-x0)^2 term")
+    ap.add_argument("--no-xres", action="store_true", help="ignore the track extrapolation uncertainty")
+    ap.add_argument("--toy-q2", type=float, default=2e-4)
+    ap.add_argument("--toy-sigma-x", type=float, default=1.0)
     ap.add_argument("--refs", nargs="+", default=["DS", "SF"], choices=["DS", "SF"])
     ap.add_argument("--channels", nargs="+", help="only these SiPMs (path or detID_sipm)")
     ap.add_argument("--save-points", action="store_true")
@@ -498,9 +600,11 @@ def main():
     a = ap.parse_args()
 
     cfg = dict(DEFAULTS, n_boot=a.n_boot, q_min=a.q_min, q_min_syst=a.q_min_syst,
-               min_cell_counts=a.min_cell_counts, weighted=not a.unweighted, with_2d=not a.no_2d)
+               min_cell_counts=a.min_cell_counts, weighted=not a.unweighted, with_2d=not a.no_2d,
+               curvature=not a.no_curvature, use_sigma_x=not a.no_xres)
     if a.selftest:
-        selftest(n_toys=a.toys, n_boot=min(a.n_boot, 50), seed=a.seed)
+        selftest(n_toys=a.toys, n_boot=min(a.n_boot, 50), seed=a.seed, q2=a.toy_q2, sigma_x=a.toy_sigma_x,
+                 use_sigma=not a.no_xres, curvature=not a.no_curvature)
         return
 
     if a.input:
