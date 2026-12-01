@@ -20,6 +20,7 @@ case "${SEL}" in
     all|catII|catIII) ARGS="${DIR}/args_runs_${SEL}.txt" ;;
     *) ARGS="$(readlink -f "${SEL}")" ;;
 esac
+[ -f "${ARGS}" ] || { echo "[ERROR] runs file not found: ${SEL}" >&2; exit 1; }
 echo " ~ TW merge: $(wc -l < "${ARGS}") runs from ${ARGS} (force ${FORCE}, delete parts ${DELETE})"
 [ "${DRY_RUN}" -eq 1 ] && { head -5 "${ARGS}"; echo " ~ dry run"; exit 0; }
 condor_submit tw_merge.sub args_file="${ARGS}" force="${FORCE}" delete_parts="${DELETE}" flavour="${FLAVOUR}"

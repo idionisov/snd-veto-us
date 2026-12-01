@@ -23,6 +23,7 @@ case "${SEL}" in
     all|catII|catIII) ARGS="${DIR}/args_runs_${SEL}.txt" ;;
     *) ARGS="$(readlink -f "${SEL}")" ;;
 esac
+[ -f "${ARGS}" ] || { echo "[ERROR] runs file not found: ${SEL}" >&2; exit 1; }
 # only runs whose merged file exists
 READY="${DIR}/args_runs_fit_ready.txt"
 while read -r run cat; do
