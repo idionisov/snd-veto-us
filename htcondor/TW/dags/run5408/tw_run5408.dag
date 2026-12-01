@@ -1,0 +1,17 @@
+# TW pipeline for run 5408 (catII): fill (91 partition jobs) -> merge (hadd) -> fit (B=100)
+CONFIG /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/run5408/dagman.config
+
+JOB FILL  /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/run5408/args_partitions.txt" flavour="workday" force="0"
+RETRY FILL 2
+
+JOB MERGE /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/run5408/args_runs.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/run5408/args_partitions.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE 2
+
+JOB FIT   /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/run5408/args_runs.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT 2
+
+PARENT FILL  CHILD MERGE
+PARENT MERGE CHILD FIT

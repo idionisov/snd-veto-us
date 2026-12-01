@@ -14,7 +14,8 @@ args_file               = $(args_file:$(base_dir)/args_runs_all.txt)
 
 executable              = $(base_dir)/run_tw_merge_worker.sh
 arguments               = $(run) $(category)
-environment             = "FORCE=$(force:0) DELETE_PARTS=$(delete_parts:0) N_JOBS=$(request_cpus)"
+expected_args           = $(expected_args:$(base_dir)/args_partitions_all.txt)
+environment             = "FORCE=$(force:0) DELETE_PARTS=$(delete_parts:0) N_JOBS=$(request_cpus) EXPECTED_ARGS=$(expected_args)"
 
 output                  = $(base_dir)/out/merge_run$(run)_$(ClusterId)_$(ProcId).out
 error                   = $(base_dir)/err/merge_run$(run)_$(ClusterId)_$(ProcId).err
