@@ -1,0 +1,103 @@
+# TW: joint time-walk + c_scint extraction
+
+One pass over the raw data fills, for every SiPM, a 3D histogram of **position along the bar
+× QDC × raw Δt** (no propagation and no time-walk correction). Both references are kept
+separately: `dt-DS` uses t₀ from the DS track, `dt-SF` uses t₀ from SciFi. A fit then extracts
+$c_\mathrm{scint}$ and the time-walk curve **together** for each SiPM, so the two are not
+iterated against each other.
+
+| stage | script | output (`/eos/user/i/idioniso/Timing/TW/…`) |
+|---|---|---|
+| fill (1 job / partition) | `scripts/tw_cscint_fill.py` | `parts/<cat>/run<RUN>/part_<P>.root` |
+| merge (1 job / run) | `hadd` | `runs/run<RUN>.root` |
+| fit (1 job / run, 8 cores) | `scripts/fit_tw_cscint.py` | `fits/run<RUN>_tw_cscint.json` |
+
+## Workflow (from lxplus)
+
+```bash
+cd /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW
+
+# pilot first: run 5120 (catII, 116 partitions) + run 9622 (catIII 2024, 40 partitions)
+./submit_fill.sh args_partitions_pilot.txt
+./submit_merge.sh args_runs_pilot.txt     # after the fill jobs finish
+./submit_fit.sh args_runs_pilot.txt       # after the merges finish (only merged runs are submitted)
+
+./submit_fill.sh --dry-run            # all 73 runs: catII all partitions + catIII 40/run (4989 jobs)
+./submit_fill.sh                      # or: catII | catIII | catIII_max15 | 2023..2026 | <args file>
+./status_tw.sh                        # progress per run
+./submit_fill.sh -m                   # resubmit missing partitions
+
+./submit_merge.sh                     # hadd per run; add --delete-parts to free EOS space
+./submit_fit.sh                       # only runs whose merged file exists; -B 200, --extra "--unweighted"
+```
+
+`--delete-parts` removes a run's partition files only if all expected partitions were present
+and the merged event counter equals the sum over partitions.
+
+## Histogram layout
+
+```
+<system>/Plane<p>/Bar<b>_<H|V>/<sipm><side>/dt-DS, dt-SF     (TH3F: x = position, y = QDC, z = raw dt)
+meta/counters                                                 (events, selections, hits filled)
+```
+Side: `L`/`R` for horizontal bars (US and Veto: SiPM < 8 → L; DS: SiPM 0 → L, 1 → R), `T` for
+vertical bars (read out on top). Examples: `24007_6` → `US/Plane4/Bar7_H/6L`,
+`11004_8` → `Veto/Plane1/Bar4_H/8R`, `30061_0` → `DS/Plane0/Bar61_V/0T`.
+
+| axis | binning |
+|---|---|
+| position | 2 cm; Veto H [−54, −6], Veto V [10, 60], US [−60, 0], DS H [−64, 0], DS V [8, 68] |
+| QDC | 33 bins on [0, 200]: 1-unit bins up to 12, then widening |
+| raw Δt | 0.2 ns; DS ref [−12, 16] ns, SF ref [−26, 4] ns (from the measured 0.5–99.5 % ranges, all years) |
+
+The selection is that of `scripts/mufilter_cscint.py`, with one change: t₀^DS is computed only
+from a *qualified* DS track. The old code fell back to any DS track.
+
+## Fit model (`scripts/fit_tw_cscint.py`)
+
+Peak of raw Δt in each (position, QDC) cell:
+
+$$\mu(x,Q) = a + m\,(x-x_0) + \frac{\alpha}{Q-Q_0} + \gamma Q,\qquad c_\mathrm{scint} = \pm 1/m$$
+
+This is the time-walk form of `fit_timewalk.py` with β fixed to 1: α/(βQ−Q₀) depends only on
+α/β and Q₀/β. The JSON stores `alpha`, `beta = 1`, `qdc0`, `gamma`, `t0`, so
+`cscint_tw.get_tw_shift()` can use the result directly.
+
+- **Cell peaks:** bin-integrated Gaussian ML fit (as in `fit_cscint_boot.py`), with one fixed
+  window width per SiPM. Cells with QDC < 2 are excluded by default (`--q-min`); in the lowest
+  bins time-walk changes by ~0.5 ns *within* a bin.
+- **Surface fit:** Q₀ is profiled on a grid; for fixed Q₀ the model is linear and solved exactly
+  (no starting values). The 1/(Q−Q₀) term is averaged over each QDC bin. Cells are weighted by
+  their bootstrap variance (`--unweighted` for equal weights).
+- **Statistical errors:** Poisson bootstrap of the 3D histogram (default 100 replicas), full chain.
+- **Systematics on c:** `peak_window` (k = 1.0, 2.0), `fit_weighting`, `fit_range` (central 60 %),
+  `q_range` (QDC ≥ 4 only). Each is evaluated on the same replicas, Barlow-corrected, and the
+  sources are added in quadrature.
+
+Diagnostics in the JSON, per SiPM and reference:
+
+| field | meaning |
+|---|---|
+| `c_scint_noTW` | c from the QDC-integrated projection (the 2D method). `c_scint − c_scint_noTW` is the time-walk bias of the 2D method |
+| `c_qbins`, `c_qbins_chi2_ndf`, `c_qbins_trend_signif` | slope fitted separately in each QDC bin (time-walk free). χ²/ndf ≈ 1 and no trend: position and QDC effects separate |
+| `chi2_ndf` | goodness of the joint model with bootstrap cell errors |
+| `tw_curve`, `tw_span` | time-walk at reference QDC values; span between low QDC and QDC 100, with errors |
+| `corr_m_A` | bootstrap correlation of slope and time-walk amplitude (identifiability) |
+| `pole_at_grid_boundary` | Q₀ hit the edge of the scan (time-walk unconstrained or nearly linear) |
+
+Toy-MC closure (`./scripts/fit_tw_cscint.py --selftest`), with QDC attenuated along the bar:
+- **Joint fit:** c within +0.01 cm/ns of the truth (about 1.5 ps at the bar edge); error
+  coverage 0.96; α, Q₀, γ recovered.
+- **2D method:** c biased by +0.93 cm/ns.
+
+## Resources (measured locally, run 5120)
+
+| | 20 k events | 100 k events | full partition (~1 M events, extrapolated) |
+|---|---|---|---|
+| wall time (shared machine) | 2.3 min | 6.9 min | ~1 h |
+| memory (RSS) | 2.0 GB | 2.5 GB | < 4 GB requested |
+| output size | 4.2 MB | 5.8 MB | ~25 MB |
+
+All 4989 partitions: ~125 GB in `parts/` until merged (`--delete-parts` frees it). Merged run files
+approach the dense size (~2400 histograms × ~140 k bins) and are estimated at a few hundred MB each.
+Check the pilot's sizes before submitting everything.

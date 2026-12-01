@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""
+fit_tw_cscint.py
+----------------
+Joint fit of the effective signal speed c_scint and the time-walk curve for every SiPM, from
+the 3D histograms (position x QDC x raw dt) filled by scripts/tw_cscint_fill.py.
+DS-reference (dt-DS) and SciFi-reference (dt-SF) histograms are fitted separately.
+
+Model for the peak position of raw dt in a (position, QDC) cell:
+
+    mu(x, Q) = a + m * (x - x0) + A / (Q - Qp) + gamma * Q ,     c_scint = side_sign / m
+
+This is the time-walk form of fit_timewalk.py, alpha / (beta*Q - QDC0) + gamma*Q, with the
+scale degeneracy of (alpha, beta, QDC0) removed: A = alpha/beta, Qp = QDC0/beta. The output also
+lists it as alpha = A, beta = 1, qdc0 = Qp, gamma, so cscint_tw.get_tw_shift() works unchanged.
+
+Method
+======
+1. Cells: every (position bin, QDC bin) inside the position fit range with QDC >= q_min.
+   The dt peak of each cell is found with the bin-integrated Gaussian ML fit of
+   fit_cscint_boot.py (fixed window +-max(1.5 sigma_ch, 3.5 bins) per channel).
+2. Surface fit: for fixed Qp the model is linear in (a, m, A, gamma), so Qp is profiled on a
+   grid (refined parabolically) and the linear part is solved exactly. The 1/(Q - Qp) term is
+   averaged over each QDC bin (the curve is steep at low QDC); the other terms are linear in
+   their variable, so bin centres are exact. Nominal: cells weighted by their bootstrap
+   variance (the joint model is meant to describe the data; chi2/ndf tells whether it does).
+3. Statistical errors: Poisson bootstrap of the 3D histogram, full chain repeated per replica.
+4. Systematics on c_scint (same replicas, Barlow-corrected shifts, as in fit_cscint_boot.py):
+     peak_window (k = 1.0, 2.0), fit_weighting (unweighted cells), fit_range (central 60 % in
+     position), q_range (cells with QDC >= q_min_syst only: tests the time-walk shape at low QDC).
+5. Diagnostics:
+     c_qbins          slope fitted separately in each QDC bin. At fixed QDC the time-walk is
+                      constant, so these are time-walk free. 'c_qbins_chi2_ndf' ~ 1 and
+                      'c_qbins_trend_signif' ~ 0 mean position and QDC effects are separable.
+     c_scint_noTW     c from the QDC-integrated 2D projection (what fit_cscint_boot.py measures).
+                      c_scint - c_scint_noTW is the bias that time-walk introduced in the 2D fit.
+     corr_m_A         bootstrap correlation of slope and time-walk amplitude (identifiability).
+     tw_curve         time-walk A/(Q-Qp)+gamma*Q at reference QDC values with bootstrap errors.
+
+Usage
+=====
+  ./fit_tw_cscint.py -i /eos/user/i/idioniso/Timing/TW/runs/run5120.root -j 8
+  ./fit_tw_cscint.py -r 5120 5122 -j 8 -B 100
+  ./fit_tw_cscint.py --selftest             # toy-MC closure test
+"""
+
+import os
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+import re
+import sys
+import json
+import time
+import argparse
+import multiprocessing
+import numpy as np
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from fit_cscint_boot import locate_peaks, wls_line, fit_histogram, get_channel_config, _robust_std  # noqa: E402
+from fit_cscint_boot import DEFAULTS as BOOT_DEFAULTS  # noqa: E402
+from tw_cscint_fill import parse_channel_path  # noqa: E402
+
+DEFAULTS = dict(
+    n_boot=100,
+    k_nominal=1.5,
+    k_variations=(1.0, 2.0),
+    prefit_half_width=1.0,
+    min_half_width_bins=3.5,
+    n_iter=15,
+    min_cell_counts=30,
+    min_cells=20,
+    min_qbins=3,
+    q_min=2.0,                 # lowest QDC bin edge used (QDC bins 1-2 bias the time-walk shape, see selftest)
+    q_min_syst=4.0,
+    range_inner_frac=0.6,
+    weighted=True,
+    eta_grid=tuple(np.linspace(np.log(0.02), np.log(400.0), 90)),
+    min_xcells_per_q=5,
+    tw_q_points=(1.5, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0),
+    with_2d=True,
+    n_boot_2d=100,
+)
+
+SYST_GROUPS = {"peak_window": "estimator", "fit_weighting": "model", "fit_range": "model", "q_range": "model"}
+
+
+# ----------------------------------------------------------------------------------------
+# Surface fit, vectorised over bootstrap replicas
+# ----------------------------------------------------------------------------------------
+def _bin_avg_inv(ql, qh, qp):
+    """Mean of 1/(Q - qp) over [ql, qh]; ql, qh: (P,), qp: (M,) -> (M, P)."""
+    return np.log((qh[None, :] - qp[:, None]) / (ql[None, :] - qp[:, None])) / (qh - ql)[None, :]
+
+
+def fit_surface(X, ql, qh, Y, w, eta_grid):
+    """
+    Fit mu = a + m (x - x0) + A <1/(Q-Qp)>_bin + gamma Q_centre to every row of Y (M, P).
+    NaN entries of Y are ignored. Qp = min(ql) - exp(eta), eta profiled on eta_grid.
+    """
+    M, P = Y.shape
+    x0 = float(X.mean())
+    Xc = X - x0
+    qc = 0.5 * (ql + qh)
+    q_floor = float(ql.min())
+    Wm = np.where(np.isfinite(Y), w[None, :], 0.0)
+    Yz = np.nan_to_num(Y)
+    eye = np.eye(4)
+
+    def solve(qp):
+        g = _bin_avg_inv(ql, qh, qp)
+        F = np.empty((M, P, 4))
+        F[..., 0] = 1.0
+        F[..., 1] = Xc[None, :]
+        F[..., 2] = g
+        F[..., 3] = qc[None, :]
+        WF = Wm[..., None] * F
+        A = np.matmul(WF.transpose(0, 2, 1), F)
+        b = np.matmul(WF.transpose(0, 2, 1), Yz[..., None])[..., 0]
+        good = np.linalg.slogdet(A)[0] > 0
+        beta = np.linalg.solve(np.where(good[:, None, None], A, eye), b[..., None])[..., 0]
+        res = Yz - np.einsum("mpk,mk->mp", F, beta)
+        chi2 = np.where(good, (Wm * res * res).sum(1), np.inf)
+        return beta, chi2
+
+    etas = np.asarray(eta_grid)
+    chi_grid = np.empty((len(etas), M))
+    for i, e in enumerate(etas):
+        chi_grid[i] = solve(np.full(M, q_floor - np.exp(e)))[1]
+    ib = np.argmin(chi_grid, axis=0)
+    i0 = np.clip(ib, 1, len(etas) - 2)
+    ar = np.arange(M)
+    cm, c0, cp = chi_grid[i0 - 1, ar], chi_grid[i0, ar], chi_grid[i0 + 1, ar]
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        den = cm - 2.0 * c0 + cp
+        sh = np.where(np.isfinite(den) & (den > 0), 0.5 * (cm - cp) / den, 0.0)
+    eta = etas[i0] + np.clip(sh, -1.0, 1.0) * (etas[1] - etas[0])
+    at_bound = (ib == 0) | (ib == len(etas) - 1)
+    eta = np.where(at_bound, etas[ib], eta)
+    qp = q_floor - np.exp(eta)
+    beta, chi2 = solve(qp)
+    return {"a": beta[:, 0], "m": beta[:, 1], "A": beta[:, 2], "gamma": beta[:, 3], "qp": qp,
+            "chi2": chi2, "ndf": (Wm > 0).sum(1) - 5, "x0": x0, "at_boundary": at_bound}
+
+
+def tw_value(fit, q):
+    return fit["A"] / (q - fit["qp"]) + fit["gamma"] * q
+
+
+# ----------------------------------------------------------------------------------------
+# One SiPM
+# ----------------------------------------------------------------------------------------
+def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, save_points=False):
+    H3 = np.asarray(H3, dtype=float)
+    xc = 0.5 * (xe[1:] + xe[:-1])
+    selx = (xc >= fit_min) & (xc <= fit_max)
+    ql_all, qh_all = np.asarray(qe[:-1], float), np.asarray(qe[1:], float)
+    selq = ql_all >= cfg["q_min"]
+    H = H3[selx][:, selq]
+    nx, nq, nt = H.shape
+    if H.sum() < cfg["min_cells"] * cfg["min_cell_counts"]:
+        return None
+    Xg, IQg = np.meshgrid(xc[selx], np.arange(nq), indexing="ij")
+    X, IQ = Xg.ravel(), IQg.ravel()
+    QL, QH = ql_all[selq][IQ], qh_all[selq][IQ]
+    C0 = H.reshape(nx * nq, nt)
+    pre = C0.sum(1) >= cfg["min_cell_counts"]
+    if pre.sum() < cfg["min_cells"]:
+        return None
+    C0, X, IQ, QL, QH = C0[pre], X[pre], IQ[pre], QL[pre], QH[pre]
+
+    R = cfg["n_boot"]
+    P = len(X)
+    C = np.empty((R + 1, P, nt))
+    C[0] = C0
+    C[1:] = rng.poisson(C0, size=(R, P, nt))
+    est = {"nominal": locate_peaks(C, te, cfg["k_nominal"], cfg)}
+    for k in cfg["k_variations"]:
+        est[f"window_k{k:g}"] = locate_peaks(C, te, k, cfg, sigma_ch=est["nominal"]["sigma_ch"])
+    del C
+
+    keep = est["nominal"]["win_counts"] >= cfg["min_cell_counts"]
+    for e in est.values():
+        keep &= np.isfinite(e["mu"][0])
+    if keep.sum() < cfg["min_cells"]:
+        return None
+    Y = {n: e["mu"][:, keep] for n, e in est.items()}
+    sig = {n: _robust_std(y[1:], axis=0) for n, y in Y.items()}
+    ok = np.all([np.isfinite(s) & (s > 0) for s in sig.values()], axis=0)
+    X, IQ, QL, QH = X[keep][ok], IQ[keep][ok], QL[keep][ok], QH[keep][ok]
+    Y = {n: v[:, ok] for n, v in Y.items()}
+    sig = {n: v[ok] for n, v in sig.items()}
+    if len(X) < cfg["min_cells"] or len(np.unique(IQ)) < cfg["min_qbins"]:
+        return None
+
+    eta = cfg["eta_grid"]
+    wfun = (lambda s: 1.0 / s ** 2) if cfg["weighted"] else (lambda s: np.ones_like(s))
+    alt_w = (lambda s: np.ones_like(s)) if cfg["weighted"] else (lambda s: 1.0 / s ** 2)
+
+    fits = {"nominal": fit_surface(X, QL, QH, Y["nominal"], wfun(sig["nominal"]), eta),
+            "fit_weighting": fit_surface(X, QL, QH, Y["nominal"], alt_w(sig["nominal"]), eta)}
+    for k in cfg["k_variations"]:
+        nm = f"window_k{k:g}"
+        fits[nm] = fit_surface(X, QL, QH, Y[nm], wfun(sig[nm]), eta)
+    span_c = 0.5 * (fit_min + fit_max)
+    inner = np.abs(X - span_c) <= 0.5 * cfg["range_inner_frac"] * (fit_max - fit_min)
+    if inner.sum() >= cfg["min_cells"] // 2 and len(np.unique(IQ[inner])) >= cfg["min_qbins"]:
+        fits["fit_range"] = fit_surface(X[inner], QL[inner], QH[inner], Y["nominal"][:, inner],
+                                        wfun(sig["nominal"][inner]), eta)
+    hiq = QL >= cfg["q_min_syst"]
+    if (~hiq).any() and hiq.sum() >= cfg["min_cells"] // 2 and len(np.unique(IQ[hiq])) >= cfg["min_qbins"]:
+        fits["q_range"] = fit_surface(X[hiq], QL[hiq], QH[hiq], Y["nominal"][:, hiq],
+                                      wfun(sig["nominal"][hiq]), eta)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        c = {n: side_sign / f["m"] for n, f in fits.items()}
+    nom = fits["nominal"]
+    c_nom = float(c["nominal"][0])
+    if not np.isfinite(c_nom) or c_nom <= 0 or c_nom > 50:
+        return None
+    cb = c["nominal"][1:]
+    cb = cb[np.isfinite(cb)]
+    delta_stat = float(np.std(cb, ddof=1))
+
+    variations, source = {}, {}
+    for n, cv in c.items():
+        if n == "nominal":
+            continue
+        diff = cv[1:] - c["nominal"][1:]
+        diff = diff[np.isfinite(diff)]
+        shift = float(cv[0] - c_nom)
+        sstat = float(np.std(diff, ddof=1)) if len(diff) > 2 else np.nan
+        contrib = float(np.sqrt(max(0.0, shift ** 2 - sstat ** 2))) if np.isfinite(sstat) else abs(shift)
+        variations[n] = {"c": float(cv[0]), "shift": shift, "shift_stat": sstat,
+                         "significance": shift / sstat if sstat and sstat > 0 else None, "contribution": contrib}
+        src = "peak_window" if n.startswith("window_k") else n
+        source[src] = max(source.get(src, 0.0), contrib)
+    syst_est = float(np.sqrt(sum(v ** 2 for s, v in source.items() if SYST_GROUPS[s] == "estimator")))
+    syst_mod = float(np.sqrt(sum(v ** 2 for s, v in source.items() if SYST_GROUPS[s] == "model")))
+    syst = float(np.hypot(syst_est, syst_mod))
+
+    # Time-walk curve at reference QDC values inside the fitted range
+    q_lo, q_hi = float(QL.min()), float(QH.max())
+    tw_curve = []
+    for q in cfg["tw_q_points"]:
+        if q_lo <= q <= q_hi:
+            v = tw_value(nom, q)
+            tw_curve.append({"qdc": q, "tw": float(v[0]), "tw_err": float(np.nanstd(v[1:], ddof=1))})
+    span = tw_value(nom, q_lo + 0.5) - tw_value(nom, min(q_hi, 100.0))
+
+    # Separability check: slope in each QDC bin
+    qb = []
+    for iq in np.unique(IQ):
+        s = IQ == iq
+        if s.sum() < cfg["min_xcells_per_q"]:
+            continue
+        f = wls_line(X[s], Y["nominal"][:, s], 1.0 / sig["nominal"][s] ** 2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cq = side_sign / f["b"]
+        err = float(np.nanstd(cq[1:], ddof=1))
+        if np.isfinite(cq[0]) and err > 0:
+            qb.append({"qdc_lo": float(QL[s][0]), "qdc_hi": float(QH[s][0]), "n_cells": int(s.sum()),
+                       "c": float(cq[0]), "c_err": err})
+    qb_chi2 = qb_trend = None
+    if len(qb) >= 3:
+        cq = np.array([q["c"] for q in qb])
+        eq = np.array([q["c_err"] for q in qb])
+        wq = 1.0 / eq ** 2
+        mean = np.sum(wq * cq) / np.sum(wq)
+        qb_chi2 = float(np.sum(wq * (cq - mean) ** 2) / (len(cq) - 1))
+        lq = np.log([0.5 * (q["qdc_lo"] + q["qdc_hi"]) for q in qb])
+        f = wls_line(lq, cq[None, :], wq)
+        qb_trend = float(f["b"][0] / f["b_err"][0]) if f["b_err"][0] > 0 else None
+
+    mb, Ab = nom["m"][1:], nom["A"][1:]
+    okb = np.isfinite(mb) & np.isfinite(Ab)
+    corr = float(np.corrcoef(mb[okb], Ab[okb])[0, 1]) if okb.sum() > 5 else None
+
+    chi2, ndf = float(nom["chi2"][0]), int(nom["ndf"][0])
+    m0 = float(nom["m"][0])
+    res = {
+        "c_scint": c_nom,
+        "delta_c_stat": delta_stat,
+        "delta_c_syst": syst,
+        "delta_c_tot": float(np.hypot(delta_stat, syst)),
+        "delta_c_syst_estimator": syst_est,
+        "delta_c_syst_model": syst_mod,
+        "delta_c_fit": delta_stat,
+        "c_boot_q16": float(np.percentile(cb, 16)),
+        "c_boot_q84": float(np.percentile(cb, 84)),
+        "syst_sources": source,
+        "variations": variations,
+        "slope": m0,
+        "slope_err": float(np.nanstd(nom["m"][1:], ddof=1)),
+        "x0": nom["x0"],
+        "t0": float(nom["a"][0] - m0 * nom["x0"]),
+        "a_at_x0": float(nom["a"][0]),
+        "alpha": float(nom["A"][0]), "alpha_err": float(np.nanstd(nom["A"][1:], ddof=1)),
+        "beta": 1.0,
+        "qdc0": float(nom["qp"][0]), "qdc0_err": float(np.nanstd(nom["qp"][1:], ddof=1)),
+        "gamma": float(nom["gamma"][0]), "gamma_err": float(np.nanstd(nom["gamma"][1:], ddof=1)),
+        "pole_at_grid_boundary": bool(nom["at_boundary"][0]),
+        "tw_curve": tw_curve,
+        "tw_span": float(span[0]), "tw_span_err": float(np.nanstd(span[1:], ddof=1)),
+        "corr_m_A": corr,
+        "chi2": chi2, "ndf": ndf, "chi2_ndf": chi2 / max(ndf, 1),
+        "c_qbins": qb, "c_qbins_chi2_ndf": qb_chi2, "c_qbins_trend_signif": qb_trend,
+        "n_cells": int(len(X)), "n_qbins": int(len(np.unique(IQ))),
+        "qdc_range": [q_lo, q_hi],
+        "sigma_core": float(est["nominal"]["sigma_ch"]),
+        "window_half_width": float(est["nominal"]["half_width"]),
+        "n_entries": float(H.sum()),
+        "fit_min": fit_min, "fit_max": fit_max, "weighted_fit": bool(cfg["weighted"]),
+    }
+
+    if cfg["with_2d"]:
+        H2 = H.sum(axis=1)                                  # (nx, nt) over selected QDC bins
+        cfg2 = dict(BOOT_DEFAULTS, n_boot=cfg["n_boot_2d"])
+        r2 = fit_histogram(H2, xe[np.r_[np.where(selx)[0], np.where(selx)[0][-1] + 1]], te,
+                           fit_min, fit_max, side_sign, rng, cfg2)
+        if r2 is not None:
+            res.update(c_scint_noTW=r2["c_scint"], delta_c_stat_noTW=r2["delta_c_stat"],
+                       delta_c_syst_noTW=r2["delta_c_syst"], chi2_ndf_noTW=r2["chi2_ndf"],
+                       curvature_signif_noTW=r2["curvature_signif"])
+    if save_points:
+        res["points"] = {"x": X.tolist(), "qdc_lo": QL.tolist(), "qdc_hi": QH.tolist(),
+                         "y": Y["nominal"][0].tolist(), "ey": sig["nominal"].tolist()}
+    return res
+
+
+# ----------------------------------------------------------------------------------------
+# File level
+# ----------------------------------------------------------------------------------------
+_G = {}
+
+
+def _init_worker(root_path, cfg, seed, run_nr, refs, save_points):
+    import uproot
+    _G.update(f=uproot.open(root_path), cfg=cfg, seed=seed, run=run_nr, refs=refs, save_points=save_points)
+
+
+def _process(path):
+    f, cfg = _G["f"], _G["cfg"]
+    det_id, sipm = parse_channel_path(path)
+    subsys, fmin, fmax, side_sign, is_vert = get_channel_config(det_id, sipm)
+    out = {}
+    for ref_i, ref in enumerate(_G["refs"]):
+        try:
+            H, xe, qe, te = f[f"{path}/dt-{ref}"].to_numpy()
+        except Exception:
+            continue
+        rng = np.random.default_rng([_G["seed"], _G["run"], det_id, sipm, ref_i])
+        try:
+            r = fit_channel(H, xe, qe, te, fmin, fmax, side_sign, rng, cfg, _G["save_points"])
+        except Exception as e:
+            print(f"[WARN] {path}/dt-{ref}: {type(e).__name__}: {e}", file=sys.stderr)
+            r = None
+        if r is not None:
+            r.update(channel=f"{det_id}_{sipm}", path=path, sipm=sipm, detID=det_id,
+                     subsystem=subsys, is_vertical=is_vert)
+            out[ref] = r
+    return path, out
+
+
+def list_channels(root_path):
+    import uproot
+    with uproot.open(root_path) as f:
+        keys = f.keys(recursive=True, cycle=False)
+    paths = sorted({k.rsplit("/", 1)[0] for k in keys if k.endswith("/dt-DS") or k.endswith("/dt-SF")})
+    return paths
+
+
+def _summary(results, refs):
+    summ = {}
+    for ref in refs:
+        ch = results[ref]
+        summ[ref] = {"n_channels": len(ch), "subsystems": {}}
+        for sub in ("Veto", "US", "DS"):
+            v = [r for r in ch.values() if r["subsystem"] == sub]
+            if not v:
+                continue
+            med = lambda k: float(np.nanmedian([r.get(k, np.nan) if r.get(k) is not None else np.nan for r in v]))
+            summ[ref]["subsystems"][sub] = {
+                "n_channels": len(v), "median_c": med("c_scint"), "median_c_noTW": med("c_scint_noTW"),
+                "median_delta_c_stat": med("delta_c_stat"), "median_delta_c_syst": med("delta_c_syst"),
+                "median_chi2_ndf": med("chi2_ndf"), "median_tw_span": med("tw_span"),
+                "median_c_qbins_chi2_ndf": med("c_qbins_chi2_ndf"),
+            }
+    return summ
+
+
+def fit_file(root_path, n_jobs=8, cfg=DEFAULTS, seed=12345, refs=("DS", "SF"), channels=None,
+             save_points=False, verbose=False):
+    m = re.search(r"run(\d+)", os.path.basename(root_path))
+    run_nr = int(m.group(1)) if m else 0
+    paths = list_channels(root_path)
+    if channels:
+        want = set(channels)
+        paths = [p for p in paths if p in want or "%d_%d" % parse_channel_path(p) in want]
+    t0 = time.time()
+    results = {ref: {} for ref in refs}
+    init = (root_path, cfg, seed, run_nr, refs, save_points)
+
+    def collect(it):
+        for i, (path, out) in enumerate(it, 1):
+            for ref, r in out.items():
+                results[ref][path] = r
+            if verbose and i % 50 == 0:
+                print(f"   run {run_nr}: {i}/{len(paths)} SiPMs ({time.time() - t0:.0f} s)", flush=True)
+
+    if n_jobs > 1:
+        with multiprocessing.get_context("fork").Pool(n_jobs, initializer=_init_worker, initargs=init) as pool:
+            collect(pool.imap_unordered(_process, paths, chunksize=2))
+    else:
+        _init_worker(*init)
+        collect(map(_process, paths))
+    for ref in refs:
+        results[ref] = dict(sorted(results[ref].items()))
+    results["summary"] = _summary(results, refs)
+    results["method"] = {
+        "script": "fit_tw_cscint.py", "seed": seed, "run": run_nr, "input": root_path,
+        "model": "mu = a + m (x - x0) + alpha/(Q - qdc0) + gamma Q ; c = side/m",
+        "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in cfg.items() if k != "eta_grid"},
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    return results
+
+
+# ----------------------------------------------------------------------------------------
+# Toy-MC closure test
+# ----------------------------------------------------------------------------------------
+def _toy(rng, c_true, A, Qp, gamma, sigma, n_events, att_len=60.0):
+    xe = np.arange(-60.0, 0.0 + 1e-9, 2.0)
+    qe = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 23, 26, 30, 35, 40,
+                   46, 53, 61, 70, 80, 92, 106, 122, 140, 160, 180, 200], float)
+    te = np.arange(-12.0, 16.0 + 1e-9, 0.2)
+    x = rng.uniform(-56.0, -4.0, n_events)
+    dist = x + 60.0                                                 # distance from the SiPM end
+    q = rng.lognormal(np.log(12.0), 0.8, n_events) * np.exp(-dist / att_len)   # Landau-like, attenuated
+    t = 4.0 + x / c_true + A / (q - Qp) + gamma * q + rng.normal(0, sigma, n_events)
+    H, _ = np.histogramdd(np.c_[x, q, t], bins=(xe, qe, te))
+    return H, xe, qe, te
+
+
+def selftest(n_toys=20, n_boot=50, seed=1):
+    cfg = dict(DEFAULTS, n_boot=n_boot, n_boot_2d=n_boot)
+    truth = dict(c_true=13.8, A=-2.0, Qp=-0.5, gamma=0.004, sigma=0.4)
+    rng = np.random.default_rng(seed)
+    print(f"Toy-MC closure: {n_toys} toys, {n_boot} replicas, truth {truth}, 1.5M events/toy\n")
+    rows = []
+    for t in range(n_toys):
+        H, xe, qe, te = _toy(rng, n_events=1_500_000, **truth)
+        r = fit_channel(H, xe, qe, te, -55.0, -5.0, 1.0, np.random.default_rng([seed, t]), cfg)
+        if r is None:
+            continue
+        rows.append((r["c_scint"], r["delta_c_stat"], r.get("c_scint_noTW", np.nan), r["alpha"], r["qdc0"],
+                     r["gamma"], r["chi2_ndf"], r["c_qbins_chi2_ndf"] or np.nan, r["tw_span"], r["tw_span_err"]))
+    a = np.array(rows)
+    c, dc, c2 = a[:, 0], a[:, 1], a[:, 2]
+    q_hi = 100.0
+    q_lo = 1.5
+    span_true = (truth["A"] / (q_lo - truth["Qp"]) + truth["gamma"] * q_lo) - (truth["A"] / (q_hi - truth["Qp"]) + truth["gamma"] * q_hi)
+    print(f"  joint fit  c: mean - true = {c.mean() - truth['c_true']:+.4f} cm/ns "
+          f"({(c.mean() - truth['c_true']) / (c.std(ddof=1) / np.sqrt(len(c))):+.2f} sigma_mean); "
+          f"toy RMS / <delta_stat> = {c.std(ddof=1) / dc.mean():.2f};  <delta_stat> = {dc.mean():.4f}")
+    print(f"  2D fit (no TW) c: mean - true = {np.nanmean(c2) - truth['c_true']:+.4f} cm/ns  <- time-walk bias of the 2D method")
+    print(f"  alpha {a[:, 3].mean():+.3f} (true {truth['A']}), qdc0 {a[:, 4].mean():+.3f} (true {truth['Qp']}), "
+          f"gamma {a[:, 5].mean():+.5f} (true {truth['gamma']})")
+    print(f"  TW span Q=1.5..100: {a[:, 8].mean():+.3f} +- {a[:, 9].mean():.3f} ns (true {span_true:+.3f})")
+    print(f"  <chi2/ndf> = {a[:, 6].mean():.2f};  <c_qbins chi2/ndf> = {np.nanmean(a[:, 7]):.2f}")
+
+
+# ----------------------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-i", "--input", help="merged run ROOT file (TW/runs/run<RUN>.root)")
+    ap.add_argument("--input-dir", default="/eos/user/i/idioniso/Timing/TW/runs")
+    ap.add_argument("-r", "--runs", nargs="+", type=int)
+    ap.add_argument("-o", "--output", default="/eos/user/i/idioniso/Timing/TW/fits",
+                    help="output JSON file (single input) or directory")
+    ap.add_argument("-j", "--jobs", type=int, default=8)
+    ap.add_argument("-B", "--n-boot", type=int, default=DEFAULTS["n_boot"])
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--q-min", type=float, default=DEFAULTS["q_min"], help="lowest QDC bin edge used")
+    ap.add_argument("--q-min-syst", type=float, default=DEFAULTS["q_min_syst"])
+    ap.add_argument("--min-cell-counts", type=int, default=DEFAULTS["min_cell_counts"])
+    ap.add_argument("--unweighted", action="store_true", help="nominal surface fit with equal cell weights")
+    ap.add_argument("--no-2d", action="store_true", help="skip the QDC-integrated comparison fit")
+    ap.add_argument("--refs", nargs="+", default=["DS", "SF"], choices=["DS", "SF"])
+    ap.add_argument("--channels", nargs="+", help="only these SiPMs (path or detID_sipm)")
+    ap.add_argument("--save-points", action="store_true")
+    ap.add_argument("-f", "--force", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--toys", type=int, default=20)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args()
+
+    cfg = dict(DEFAULTS, n_boot=a.n_boot, q_min=a.q_min, q_min_syst=a.q_min_syst,
+               min_cell_counts=a.min_cell_counts, weighted=not a.unweighted, with_2d=not a.no_2d)
+    if a.selftest:
+        selftest(n_toys=a.toys, n_boot=min(a.n_boot, 50), seed=a.seed)
+        return
+
+    if a.input:
+        inputs = [a.input]
+    elif a.runs:
+        inputs = [os.path.join(a.input_dir, f"run{r}.root") for r in a.runs]
+    else:
+        inputs = sorted(os.path.join(a.input_dir, x) for x in os.listdir(a.input_dir) if re.fullmatch(r"run\d+\.root", x))
+    single = a.output.endswith(".json") and len(inputs) == 1
+    if not single:
+        os.makedirs(a.output, exist_ok=True)
+    for path in inputs:
+        if not os.path.exists(path):
+            print(f"[ERROR] missing {path}", file=sys.stderr)
+            continue
+        run = re.search(r"run(\d+)", os.path.basename(path)).group(1)
+        out = a.output if single else os.path.join(a.output, f"run{run}_tw_cscint.json")
+        if os.path.exists(out) and not a.force:
+            print(f"[SKIP] {out} exists (use -f)")
+            continue
+        print(f"[RUN {run}] {path} -> {out} (B={cfg['n_boot']}, jobs={a.jobs})", flush=True)
+        res = fit_file(path, a.jobs, cfg, a.seed, tuple(a.refs), a.channels, a.save_points, a.verbose)
+        tmp = out + ".tmp"
+        with open(tmp, "w") as jf:
+            json.dump(res, jf, indent=1)
+        os.replace(tmp, out)
+        for ref in a.refs:
+            for sub, v in res["summary"][ref]["subsystems"].items():
+                print(f"   {ref}/{sub:4s}: {v['n_channels']:4d} SiPMs | c {v['median_c']:.2f} (2D {v['median_c_noTW']:.2f}) | "
+                      f"stat {v['median_delta_c_stat']:.3f} syst {v['median_delta_c_syst']:.3f} | chi2/ndf {v['median_chi2_ndf']:.2f} | "
+                      f"TW span {v['median_tw_span']:+.2f} ns | c(Q) chi2/ndf {v['median_c_qbins_chi2_ndf']:.2f}")
+        print(f"   done in {res['method']['elapsed_s']} s", flush=True)
+
+
+if __name__ == "__main__":
+    main()

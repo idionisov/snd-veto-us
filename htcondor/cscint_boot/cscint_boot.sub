@@ -1,0 +1,41 @@
+# ==============================================================================
+# HTCondor Submit File: bootstrap c_scint fits per run (scripts/fit_cscint_boot.py)
+#
+#   condor_submit cscint_boot.sub                                  # all runs
+#   condor_submit cscint_boot.sub args_file=$PWD/args_catII_stable.txt
+#   condor_submit cscint_boot.sub n_boot=500 force=1 extra="--weighted"
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/cscint_boot
+initialdir              = $(base_dir)
+
+args_file               = $(args_file:$(base_dir)/args_all.txt)
+flavour                 = $(flavour:workday)
+force                   = $(force:0)
+n_boot                  = $(n_boot:200)
+in_dir                  = $(in_dir:/eos/user/i/idioniso/Timing/cscint/runs)
+out_dir                 = $(out_dir:/eos/user/i/idioniso/Timing/cscint/fits_boot)
+extra                   = $(extra:)
+
+executable              = $(base_dir)/run_boot_worker.sh
+arguments               = $(run) $(in_dir) $(out_dir)
+environment             = "FORCE=$(force) N_BOOT=$(n_boot) N_JOBS=$(request_cpus) EXTRA_ARGS='$(extra)'"
+
+output                  = $(base_dir)/out/boot_run$(run)_$(ClusterId)_$(ProcId).out
+error                   = $(base_dir)/err/boot_run$(run)_$(ClusterId)_$(ProcId).err
+log                     = $(base_dir)/log/cscint_boot_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+request_cpus            = 8
+request_memory          = 8GB
+request_disk            = 2GB
+max_retries             = 2
+
+queue run from $(args_file)

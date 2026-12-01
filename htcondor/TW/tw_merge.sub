@@ -1,0 +1,36 @@
+# ==============================================================================
+# HTCondor Submit File: TW merge of partitions into one file per run (hadd)
+#
+# Input : /eos/user/i/idioniso/Timing/TW/parts/<category>/run<RUN>/part_*.root
+# Output: /eos/user/i/idioniso/Timing/TW/runs/run<RUN>.root
+# delete_parts=1 removes the partition files after a verified merge
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW
+initialdir              = $(base_dir)
+
+flavour                 = $(flavour:workday)
+args_file               = $(args_file:$(base_dir)/args_runs_all.txt)
+
+executable              = $(base_dir)/run_tw_merge_worker.sh
+arguments               = $(run) $(category)
+environment             = "FORCE=$(force:0) DELETE_PARTS=$(delete_parts:0) N_JOBS=$(request_cpus)"
+
+output                  = $(base_dir)/out/merge_run$(run)_$(ClusterId)_$(ProcId).out
+error                   = $(base_dir)/err/merge_run$(run)_$(ClusterId)_$(ProcId).err
+log                     = $(base_dir)/log/tw_merge_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+request_cpus            = 4
+request_memory          = 8GB
+request_disk            = 30GB
+max_retries             = 2
+
+queue run, category from $(args_file)

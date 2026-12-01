@@ -1,0 +1,38 @@
+# ==============================================================================
+# HTCondor Submit File: joint c_scint + time-walk fit per run (scripts/fit_tw_cscint.py)
+#
+# Input : /eos/user/i/idioniso/Timing/TW/runs/run<RUN>.root
+# Output: /eos/user/i/idioniso/Timing/TW/fits/run<RUN>_tw_cscint.json
+# ==============================================================================
+
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW
+initialdir              = $(base_dir)
+
+flavour                 = $(flavour:workday)
+args_file               = $(args_file:$(base_dir)/args_runs_all.txt)
+n_boot                  = $(n_boot:100)
+out_dir                 = $(out_dir:/eos/user/i/idioniso/Timing/TW/fits)
+extra                   = $(extra:)
+
+executable              = $(base_dir)/run_tw_fit_worker.sh
+arguments               = $(run) $(out_dir)
+environment             = "FORCE=$(force:0) N_BOOT=$(n_boot) N_JOBS=$(request_cpus) EXTRA_ARGS='$(extra)'"
+
+output                  = $(base_dir)/out/fit_run$(run)_$(ClusterId)_$(ProcId).out
+error                   = $(base_dir)/err/fit_run$(run)_$(ClusterId)_$(ProcId).err
+log                     = $(base_dir)/log/tw_fit_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+request_cpus            = 8
+request_memory          = 12GB
+request_disk            = 10GB
+max_retries             = 2
+
+queue run, category from $(args_file)
