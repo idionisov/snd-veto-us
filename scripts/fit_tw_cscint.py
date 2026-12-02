@@ -107,6 +107,9 @@ EXTRA_TERMS = ("lnq", "inv2", "quadq", "xlnq")
 #   inv2  : A2 * ((q_floor - Qp) / (Q - Qp))^2        (second, steeper time-walk component with the same pole)
 #   quadq : d  * (Q / 100)^2
 #   xlnq  : k  * (x - x0) * ln(Q / 20)            slope depends on QDC: c(Q) = side / (m + k ln(Q/20)); c_scint is c at Q = 20
+#   lowq_flat: QDC bins that lose (almost) all their cells (< min_xcells_per_q survive) are replaced by ONE point each: the position terms of the
+#              nominal fit are removed from every position bin (replica by replica), the position bins are summed and the peak is located.
+#              The point constrains a + TW(Q) only (no slope information). Often the lowest QDC bins, sometimes the top ones.
 ALT_Q_GRID = (2, 3, 4, 6, 8, 10, 15, 20, 30, 50, 75, 100, 150, 200)
 DEFAULT_ALT_FITS = {
     "lnq": dict(extra=("lnq",)),
@@ -120,6 +123,8 @@ DEFAULT_ALT_FITS = {
     "qmin6_qmax100": dict(q_min=6.0, q_max=100.0),
     "lnq_qmin4": dict(q_min=4.0, extra=("lnq",)),
     "lnq_qmax100": dict(q_max=100.0, extra=("lnq",)),
+    "lowq_flat": dict(lowq_flat=True),
+    "lowq_flat_lnq": dict(lowq_flat=True, extra=("lnq",)),
 }
 
 
@@ -274,6 +279,35 @@ def x_effective(xe, marg, sigma, grid_step=0.1):
         else:
             E1[i], E2[i] = (p * xt).sum() / tot, (p * xt * xt).sum() / tot
     return E1, E2
+
+
+def _shift_matrix(te, s):
+    """(nt, nt) matrix moving counts of old dt bin j to new bins i for dt' = dt - s (uniform inside a bin)."""
+    lo, hi = te[:-1] - s, te[1:] - s
+    ov = np.clip(np.minimum(hi[:, None], te[None, 1:]) - np.maximum(lo[:, None], te[None, :-1]), 0, None)
+    return ov / (te[1] - te[0])
+
+
+def lowq_flat_points(H, te, E1, E2, x0, nom, thin, rng, cfg, sigma_ch):
+    """
+    Position-flattened peak of every QDC bin in `thin` (bins that lost their cells).
+    The position terms of the nominal fit (replica by replica) are removed from every position bin of H (nx, nq, nt),
+    the position bins are summed, and the peak of the sum is located. Returns (mu (R+1, n), win_counts (n,)).
+    """
+    R1 = len(nom["m"])
+    Ht = H[:, thin, :]
+    nx, nth, nt = Ht.shape
+    C = np.empty((R1, nth, nt))
+    lin, quad = E1 - x0, E2 - 2.0 * x0 * E1 + x0 * x0
+    for r in range(R1):
+        Hr = Ht if r == 0 else rng.poisson(Ht)
+        sh = nom["m"][r] * lin + nom["q2"][r] * quad
+        out = np.zeros((nth, nt))
+        for ix in range(nx):
+            out += Hr[ix] @ _shift_matrix(te, sh[ix])
+        C[r] = out
+    est = locate_peaks(C, te, cfg["k_nominal"], cfg, sigma_ch=sigma_ch)
+    return est["mu"], est["win_counts"]
 
 
 def tw_value(fit, q):
@@ -438,14 +472,43 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
     elif spec_all in (None, "none"):
         spec_all = {}
     qcell = 0.5 * (QL + QH)
+    flat = None                                             # position-flattened points of the thin QDC bins (lowq_flat)
+    if any(sp.get("lowq_flat") for sp in spec_all.values()):
+        ql_s, qh_s = ql_all[selq], qh_all[selq]
+        thin = np.where(np.bincount(IQ, minlength=len(ql_s)) < cfg["min_xcells_per_q"])[0]
+        if len(thin):
+            if sx is None:
+                E1f, E2f = xc[selx], xc[selx] ** 2
+            else:
+                E1a, E2a = x_effective(xe, H3.sum(axis=(1, 2)), sx)
+                E1f, E2f = E1a[selx], E2a[selx]
+            muf, wcf = lowq_flat_points(H, te, E1f, E2f, span_c, nom, thin, rng, cfg, est["nominal"]["sigma_ch"])
+            sgf = _robust_std(muf[1:], axis=0)
+            okf = np.isfinite(muf[0]) & np.isfinite(sgf) & (sgf > 0) & (wcf >= cfg["min_cell_counts"])
+            if okf.any():
+                flat = dict(iq=thin[okf], ql=ql_s[thin[okf]], qh=qh_s[thin[okf]], Y=muf[:, okf], sig=sgf[okf])
     for nm, spec in dict(baseline={}, **spec_all).items():
         qmn = float(spec.get("q_min", cfg["q_min"])); qmx = float(spec.get("q_max") or np.inf)
         extra = tuple(spec.get("extra", ()))
         msk = (QL >= qmn - 1e-9) & (QH <= qmx + 1e-9)
+        use_flat = bool(spec.get("lowq_flat")) and flat is not None
+        if spec.get("lowq_flat") and not use_flat:
+            continue
+        if use_flat:                                        # replace the thin bins' cells by one flattened point each
+            msk = msk & ~np.isin(IQ, flat["iq"])
         if msk.sum() < cfg["min_cells"] // 2 or len(np.unique(IQ[msk])) < cfg["min_qbins"] + len(extra):
             continue
-        fa = fit_surface(Xe_[msk], QL[msk], QH[msk], Y["nominal"][:, msk], wfun(sig["nominal"][msk]), eta, X2e_[msk],
-                         curv, x0=span_c, extra=extra)
+        if use_flat:
+            nf = len(flat["ql"])
+            Xf = np.concatenate([Xe_[msk], np.full(nf, span_c)]); X2f = np.concatenate([X2e_[msk], np.full(nf, span_c ** 2)])
+            qlf = np.concatenate([QL[msk], flat["ql"]]); qhf = np.concatenate([QH[msk], flat["qh"]])
+            Yf = np.concatenate([Y["nominal"][:, msk], flat["Y"]], axis=1)
+            sgf_all = np.concatenate([sig["nominal"][msk], flat["sig"]])
+            fa = fit_surface(Xf, qlf, qhf, Yf, wfun(sgf_all), eta, X2f, curv, x0=span_c, extra=extra)
+            pred_f = surface_predict(fa, 0, Xf, X2f, qlf, qhf, curv, extra)
+        else:
+            fa = fit_surface(Xe_[msk], QL[msk], QH[msk], Y["nominal"][:, msk], wfun(sig["nominal"][msk]), eta, X2e_[msk],
+                             curv, x0=span_c, extra=extra)
         with np.errstate(divide="ignore", invalid="ignore"):
             ca = side_sign / fa["m"]
         cbo = ca[1:][np.isfinite(ca[1:])]
@@ -460,7 +523,9 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
             tw_err = np.nanstd(twv[1:], axis=0, ddof=1)
         alt[nm] = {
             "q_min": qmn, "q_max": None if not np.isfinite(qmx) else qmx, "extra": list(extra),
-            "n_cells": int(msk.sum()), "qdc_range": [float(QL[msk].min()), float(QH[msk].max())],
+            "n_cells": int(msk.sum()) + (len(flat["ql"]) if use_flat else 0),
+            "qdc_range": [float(min(QL[msk].min(), flat["ql"].min() if use_flat else np.inf)),
+                          float(max(QH[msk].max(), flat["qh"].max() if use_flat else 0.0))],
             "c_scint": float(ca[0]), "delta_c_stat": float(np.std(cbo, ddof=1)) if len(cbo) > 2 else None,
             "chi2_ndf": float(fa["chi2"][0] / max(int(fa["ndf"][0]), 1)), "ndf": int(fa["ndf"][0]),
             "a_at_x0": float(fa["a"][0]), "slope": float(fa["m"][0]), "q2": float(fa["q2"][0]),
@@ -471,6 +536,12 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
             "rms_core": _rms((qcell >= 8) & (qcell <= 100)),
             "tw": [float(x) for x in twv[0]], "tw_err": [float(x) for x in tw_err],
         }
+        if use_flat:
+            rf = Yf[0, -len(flat["ql"]):] - pred_f[-len(flat["ql"]):]
+            alt[nm]["n_flat"] = int(len(flat["ql"]))
+            alt[nm]["rms_flat"] = float(np.sqrt(np.mean(rf ** 2)))
+            alt[nm]["flat_points"] = [{"ql": float(a), "qh": float(b), "mpv": float(y), "err": float(e)}
+                                      for a, b, y, e in zip(flat["ql"], flat["qh"], flat["Y"][0], flat["sig"])]
         alt[nm] = _round_floats(alt[nm])
         if cfg.get("alt_cell_resid"):          # per-cell residuals (diagnostic scans only; large)
             alt[nm]["resid"] = {"qc": qcell.tolist(), "x": Xe_.tolist(), "r": [float(x) for x in rr], "s": [float(x) for x in sig["nominal"]]}
