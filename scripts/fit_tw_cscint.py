@@ -75,6 +75,8 @@ DEFAULTS = dict(
     min_qbins=3,
     q_min=2.0,                 # lowest QDC bin edge used (QDC bins 1-2 bias the time-walk shape, see selftest)
     q_min_syst=4.0,
+    q_max=None,                # highest QDC bin edge used (None = no upper cut)
+    alt_fits="default",        # alternative surface models / QDC ranges stored per SiPM ("default", "none", or a dict)
     range_inner_frac=0.6,
     weighted=True,
     eta_grid=tuple(np.linspace(np.log(0.02), np.log(400.0), 90)),
@@ -99,7 +101,90 @@ def _bin_avg_inv(ql, qh, qp):
     return np.log((qh[None, :] - qp[:, None]) / (ql[None, :] - qp[:, None])) / (qh - ql)[None, :]
 
 
-def fit_surface(X, ql, qh, Y, w, eta_grid, X2=None, curv=True, x0=None):
+Q_REF = 20.0
+EXTRA_TERMS = ("lnq", "inv2", "quadq", "xlnq")
+#   lnq   : b  * ln(Q / 20)
+#   inv2  : A2 * ((q_floor - Qp) / (Q - Qp))^2        (second, steeper time-walk component with the same pole)
+#   quadq : d  * (Q / 100)^2
+#   xlnq  : k  * (x - x0) * ln(Q / 20)            slope depends on QDC: c(Q) = side / (m + k ln(Q/20)); c_scint is c at Q = 20
+ALT_Q_GRID = (2, 3, 4, 6, 8, 10, 15, 20, 30, 50, 75, 100, 150, 200)
+DEFAULT_ALT_FITS = {
+    "lnq": dict(extra=("lnq",)),
+    "inv2": dict(extra=("inv2",)),
+    "quadq": dict(extra=("quadq",)),
+    "lnq_inv2": dict(extra=("lnq", "inv2")),
+    "xlnq": dict(extra=("xlnq",)),
+    "lnq_xlnq": dict(extra=("lnq", "xlnq")),
+    "qmin4": dict(q_min=4.0), "qmin6": dict(q_min=6.0), "qmin8": dict(q_min=8.0),
+    "qmax60": dict(q_max=60.0), "qmax100": dict(q_max=100.0),
+    "qmin6_qmax100": dict(q_min=6.0, q_max=100.0),
+    "lnq_qmin4": dict(q_min=4.0, extra=("lnq",)),
+    "lnq_qmax100": dict(q_max=100.0, extra=("lnq",)),
+}
+
+
+def _round_floats(o, nd=6):
+    """6 significant digits for the stored alternative fits (keeps the JSON small)."""
+    if isinstance(o, float):
+        return float(f"{o:.{nd}g}") if np.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _round_floats(v, nd) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_round_floats(v, nd) for v in o]
+    return o
+
+
+def _extra_cols(extra, ql, qh, qc, qp, q_floor, Xc=None):
+    """Columns of the extra time-walk terms, shape (M, P) each."""
+    out = []
+    for t in extra:
+        if t == "lnq":
+            out.append(np.broadcast_to(np.log(qc / Q_REF)[None, :], (len(qp), len(qc))))
+        elif t == "inv2":
+            s2 = ((q_floor - qp) ** 2)[:, None]
+            out.append(s2 * (1.0 / (ql[None, :] - qp[:, None]) - 1.0 / (qh[None, :] - qp[:, None])) / (qh - ql)[None, :])
+        elif t == "quadq":
+            out.append(np.broadcast_to(((qc / 100.0) ** 2)[None, :], (len(qp), len(qc))))
+        elif t == "xlnq":
+            out.append(np.broadcast_to((Xc * np.log(qc / Q_REF))[None, :], (len(qp), len(qc))))
+        else:
+            raise ValueError(t)
+    return out
+
+
+def tw_eval(f, q, row=None, extra=()):
+    """Time-walk part (without the offset a) of a fit_surface result at QDC q (1-D). Returns (M, len(q))."""
+    q = np.asarray(q, float)[None, :]
+    sl = slice(None) if row is None else slice(row, row + 1)
+    qp = f["qp"][sl][:, None]
+    v = f["A"][sl][:, None] / (q - qp) + f["gamma"][sl][:, None] * q
+    for t in extra:
+        if t == "xlnq":                       # slope coupling, no pure time-walk part
+            continue
+        c = f["extra"][t][sl][:, None]
+        if t == "lnq":
+            v = v + c * np.log(q / Q_REF)
+        elif t == "inv2":
+            v = v + c * ((f["q_floor"] - qp) / (q - qp)) ** 2
+        elif t == "quadq":
+            v = v + c * (q / 100.0) ** 2
+    return v
+
+
+def surface_predict(f, row, X, X2, ql, qh, curv=True, extra=()):
+    """Model value at every cell for replica `row` of a fit_surface result."""
+    x0 = f["x0"]; Xc = X - x0; X2c = X2 - 2.0 * x0 * X + x0 * x0
+    qc = 0.5 * (ql + qh); qp = f["qp"][row:row + 1]
+    g = _bin_avg_inv(ql, qh, qp)[0]
+    v = f["a"][row] + f["m"][row] * Xc + f["A"][row] * g + f["gamma"][row] * qc
+    if curv:
+        v = v + f["q2"][row] * X2c
+    for t, col in zip(extra, _extra_cols(extra, ql, qh, qc, qp, f["q_floor"], Xc)):
+        v = v + f["extra"][t][row] * col[0]
+    return v
+
+
+def fit_surface(X, ql, qh, Y, w, eta_grid, X2=None, curv=True, x0=None, extra=()):
     """
     Fit mu = a + m (x - x0) [+ q2 (x - x0)^2] + A <1/(Q-Qp)>_bin + gamma Q_centre to every row of Y (M, P).
     X, X2 are the (effective) regressors E[x] and E[x^2] of every cell (X2 = X^2 when the position is exact).
@@ -110,7 +195,7 @@ def fit_surface(X, ql, qh, Y, w, eta_grid, X2=None, curv=True, x0=None):
     Xc = X - x0
     X2 = X * X if X2 is None else X2
     X2c = X2 - 2.0 * x0 * X + x0 * x0                  # E[(x - x0)^2]
-    K = 5 if curv else 4
+    K = (5 if curv else 4) + len(extra)
     qc = 0.5 * (ql + qh)
     q_floor = float(ql.min())
     Wm = np.where(np.isfinite(Y), w[None, :], 0.0)
@@ -126,6 +211,8 @@ def fit_surface(X, ql, qh, Y, w, eta_grid, X2=None, curv=True, x0=None):
         F[..., 3] = qc[None, :]
         if curv:
             F[..., 4] = X2c[None, :]
+        for j, col in enumerate(_extra_cols(extra, ql, qh, qc, qp, q_floor, Xc), start=5 if curv else 4):
+            F[..., j] = col
         WF = Wm[..., None] * F
         A = np.matmul(WF.transpose(0, 2, 1), F)
         b = np.matmul(WF.transpose(0, 2, 1), Yz[..., None])[..., 0]
@@ -153,6 +240,7 @@ def fit_surface(X, ql, qh, Y, w, eta_grid, X2=None, curv=True, x0=None):
     beta, chi2 = solve(qp)
     return {"a": beta[:, 0], "m": beta[:, 1], "A": beta[:, 2], "gamma": beta[:, 3],
             "q2": beta[:, 4] if curv else np.zeros(M), "qp": qp,
+            "extra": {t: beta[:, (5 if curv else 4) + j] for j, t in enumerate(extra)}, "q_floor": q_floor,
             "chi2": chi2, "ndf": (Wm > 0).sum(1) - K - 1, "x0": x0, "at_boundary": at_bound}
 
 
@@ -200,7 +288,7 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
     xc = 0.5 * (xe[1:] + xe[:-1])
     selx = (xc >= fit_min) & (xc <= fit_max)
     ql_all, qh_all = np.asarray(qe[:-1], float), np.asarray(qe[1:], float)
-    selq = ql_all >= cfg["q_min"]
+    selq = (ql_all >= cfg["q_min"]) & (qh_all <= (np.inf if cfg.get("q_max") is None else cfg["q_max"]) + 1e-9)
     H = H3[selx][:, selq]
     nx, nq, nt = H.shape
     if H.sum() < cfg["min_cells"] * cfg["min_cell_counts"]:
@@ -341,6 +429,52 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
 
     chi2, ndf = float(nom["chi2"][0]), int(nom["ndf"][0])
     m0 = float(nom["m"][0])
+
+    # Alternative surface models / QDC ranges on the same cell peaks, stored for later comparison
+    alt = {}
+    spec_all = cfg.get("alt_fits", "default")
+    if spec_all == "default":
+        spec_all = DEFAULT_ALT_FITS
+    elif spec_all in (None, "none"):
+        spec_all = {}
+    qcell = 0.5 * (QL + QH)
+    for nm, spec in dict(baseline={}, **spec_all).items():
+        qmn = float(spec.get("q_min", cfg["q_min"])); qmx = float(spec.get("q_max") or np.inf)
+        extra = tuple(spec.get("extra", ()))
+        msk = (QL >= qmn - 1e-9) & (QH <= qmx + 1e-9)
+        if msk.sum() < cfg["min_cells"] // 2 or len(np.unique(IQ[msk])) < cfg["min_qbins"] + len(extra):
+            continue
+        fa = fit_surface(Xe_[msk], QL[msk], QH[msk], Y["nominal"][:, msk], wfun(sig["nominal"][msk]), eta, X2e_[msk],
+                         curv, x0=span_c, extra=extra)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ca = side_sign / fa["m"]
+        cbo = ca[1:][np.isfinite(ca[1:])]
+        pred = surface_predict(fa, 0, Xe_, X2e_, QL, QH, curv, extra)
+        rr = Y["nominal"][0] - pred
+
+        def _rms(sel):
+            sel = sel & np.isfinite(rr)
+            return float(np.sqrt(np.mean(rr[sel] ** 2))) if sel.sum() >= 3 else None
+        twv = tw_eval(fa, ALT_Q_GRID, None, extra)
+        with np.errstate(invalid="ignore"):
+            tw_err = np.nanstd(twv[1:], axis=0, ddof=1)
+        alt[nm] = {
+            "q_min": qmn, "q_max": None if not np.isfinite(qmx) else qmx, "extra": list(extra),
+            "n_cells": int(msk.sum()), "qdc_range": [float(QL[msk].min()), float(QH[msk].max())],
+            "c_scint": float(ca[0]), "delta_c_stat": float(np.std(cbo, ddof=1)) if len(cbo) > 2 else None,
+            "chi2_ndf": float(fa["chi2"][0] / max(int(fa["ndf"][0]), 1)), "ndf": int(fa["ndf"][0]),
+            "a_at_x0": float(fa["a"][0]), "slope": float(fa["m"][0]), "q2": float(fa["q2"][0]),
+            "alpha": float(fa["A"][0]), "qdc0": float(fa["qp"][0]), "gamma": float(fa["gamma"][0]),
+            "q_floor": float(fa["q_floor"]), "extra_coef": {t: float(v[0]) for t, v in fa["extra"].items()},
+            "pole_at_grid_boundary": bool(fa["at_boundary"][0]),
+            "rms_in": _rms(msk), "rms_low": _rms(~msk & (QL < qmn - 1e-9)), "rms_high": _rms(~msk & (QH > qmx + 1e-9)),
+            "rms_core": _rms((qcell >= 8) & (qcell <= 100)),
+            "tw": [float(x) for x in twv[0]], "tw_err": [float(x) for x in tw_err],
+        }
+        alt[nm] = _round_floats(alt[nm])
+        if cfg.get("alt_cell_resid"):          # per-cell residuals (diagnostic scans only; large)
+            alt[nm]["resid"] = {"qc": qcell.tolist(), "x": Xe_.tolist(), "r": [float(x) for x in rr], "s": [float(x) for x in sig["nominal"]]}
+
     res = {
         "c_scint": c_nom,
         "delta_c_stat": delta_stat,
@@ -376,6 +510,7 @@ def fit_channel(H3, xe, qe, te, fit_min, fit_max, side_sign, rng, cfg=DEFAULTS, 
         "window_half_width": float(est["nominal"]["half_width"]),
         "n_entries": float(H.sum()),
         "fit_min": fit_min, "fit_max": fit_max, "weighted_fit": bool(cfg["weighted"]),
+        "alt_fits": alt, "alt_q": list(ALT_Q_GRID),
     }
 
     if cfg["with_2d"]:
@@ -583,6 +718,8 @@ def main():
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--q-min", type=float, default=DEFAULTS["q_min"], help="lowest QDC bin edge used")
     ap.add_argument("--q-min-syst", type=float, default=DEFAULTS["q_min_syst"])
+    ap.add_argument("--q-max", type=float, default=None, help="highest QDC bin edge used (default: no cut)")
+    ap.add_argument("--no-alt-fits", action="store_true", help="do not store the alternative models / QDC ranges")
     ap.add_argument("--min-cell-counts", type=int, default=DEFAULTS["min_cell_counts"])
     ap.add_argument("--unweighted", action="store_true", help="nominal surface fit with equal cell weights")
     ap.add_argument("--no-2d", action="store_true", help="skip the QDC-integrated comparison fit")
@@ -601,7 +738,8 @@ def main():
 
     cfg = dict(DEFAULTS, n_boot=a.n_boot, q_min=a.q_min, q_min_syst=a.q_min_syst,
                min_cell_counts=a.min_cell_counts, weighted=not a.unweighted, with_2d=not a.no_2d,
-               curvature=not a.no_curvature, use_sigma_x=not a.no_xres)
+               curvature=not a.no_curvature, use_sigma_x=not a.no_xres, q_max=a.q_max,
+               alt_fits="none" if a.no_alt_fits else "default")
     if a.selftest:
         selftest(n_toys=a.toys, n_boot=min(a.n_boot, 50), seed=a.seed, q2=a.toy_q2, sigma_x=a.toy_sigma_x,
                  use_sigma=not a.no_xres, curvature=not a.no_curvature)

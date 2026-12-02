@@ -91,6 +91,14 @@ This is the time-walk form of `fit_timewalk.py` with β fixed to 1: α/(βQ−Q�
   `q_range` (QDC ≥ 4 only), `x_resolution` (σ_x → 0, 2σ_x). Each is evaluated on the same replicas, Barlow-corrected, and the
   sources are added in quadrature.
 
+- **QDC range:** `--q-min` (default 2) and `--q-max` (default none) select the cells used. Scans on run 5408 (30 Veto and 30 US SiPMs) show that the
+  Veto model fails below QDC ~6 and that the US c rises by about 0.07 / 0.13 / 0.19 cm/ns when q_min goes 2 → 6 / 8 / 10 (the slope depends on QDC).
+- **Alternative fits (`alt_fits`):** every SiPM also stores 13 alternative fits on the same cell peaks (`--no-alt-fits` switches them off, ~12 KB per SiPM and reference):
+  extra time-walk terms `lnq` (b ln(Q/20)), `inv2` (second term A2 ((Q_floor-Q0)/(Q-Q0))^2), `quadq` (d (Q/100)^2), `xlnq` (slope depends on QDC, c is c(Q=20)),
+  combinations, and QDC ranges `qmin4/6/8`, `qmax60/100`, `qmin6_qmax100`, plus a `baseline`. Per variant: c, χ²/ndf, all parameters, the time-walk curve on `alt_q`
+  (without a(x0)), and the rms residual of the cells inside the fit range (`rms_in`), below it (`rms_low`), above it (`rms_high`) and in QDC 8–100 (`rms_core`).
+  Extrapolated curves of poorly constrained variants can be unstable; check `tw` before using one.
+
 Diagnostics in the JSON, per SiPM and reference:
 
 | field | meaning |
