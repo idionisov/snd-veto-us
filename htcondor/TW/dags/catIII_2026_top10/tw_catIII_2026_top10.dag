@@ -1,0 +1,132 @@
+# TW pipeline catIII_2026_top10: 10 runs, fill -> merge -> fit (B=100, flavour workday)
+CONFIG /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/dagman.config
+
+# ---- run 12798 (catIII, 39 partitions)
+JOB FILL_12798 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_12798 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_12798.txt" flavour="workday" force="0"
+RETRY FILL_12798 2
+JOB MERGE_12798 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_12798 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_12798.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_12798.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_12798 2
+JOB FIT_12798 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_12798 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_12798.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_12798 2
+PARENT FILL_12798 CHILD MERGE_12798
+PARENT MERGE_12798 CHILD FIT_12798
+
+# ---- run 12966 (catIII, 17 partitions)
+JOB FILL_12966 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_12966 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_12966.txt" flavour="workday" force="0"
+RETRY FILL_12966 2
+JOB MERGE_12966 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_12966 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_12966.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_12966.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_12966 2
+JOB FIT_12966 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_12966 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_12966.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_12966 2
+PARENT FILL_12966 CHILD MERGE_12966
+PARENT MERGE_12966 CHILD FIT_12966
+
+# ---- run 13085 (catIII, 40 partitions)
+JOB FILL_13085 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13085 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13085.txt" flavour="workday" force="0"
+RETRY FILL_13085 2
+JOB MERGE_13085 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13085 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13085.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13085.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13085 2
+JOB FIT_13085 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13085 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13085.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13085 2
+PARENT FILL_13085 CHILD MERGE_13085
+PARENT MERGE_13085 CHILD FIT_13085
+
+# ---- run 13162 (catIII, 40 partitions)
+JOB FILL_13162 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13162 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13162.txt" flavour="workday" force="0"
+RETRY FILL_13162 2
+JOB MERGE_13162 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13162 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13162.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13162.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13162 2
+JOB FIT_13162 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13162 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13162.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13162 2
+PARENT FILL_13162 CHILD MERGE_13162
+PARENT MERGE_13162 CHILD FIT_13162
+
+# ---- run 13190 (catIII, 40 partitions)
+JOB FILL_13190 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13190 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13190.txt" flavour="workday" force="0"
+RETRY FILL_13190 2
+JOB MERGE_13190 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13190 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13190.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13190.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13190 2
+JOB FIT_13190 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13190 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13190.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13190 2
+PARENT FILL_13190 CHILD MERGE_13190
+PARENT MERGE_13190 CHILD FIT_13190
+
+# ---- run 13281 (catIII, 40 partitions)
+JOB FILL_13281 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13281 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13281.txt" flavour="workday" force="0"
+RETRY FILL_13281 2
+JOB MERGE_13281 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13281 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13281.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13281.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13281 2
+JOB FIT_13281 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13281 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13281.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13281 2
+PARENT FILL_13281 CHILD MERGE_13281
+PARENT MERGE_13281 CHILD FIT_13281
+
+# ---- run 13406 (catIII, 40 partitions)
+JOB FILL_13406 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13406 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13406.txt" flavour="workday" force="0"
+RETRY FILL_13406 2
+JOB MERGE_13406 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13406 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13406.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13406.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13406 2
+JOB FIT_13406 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13406 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13406.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13406 2
+PARENT FILL_13406 CHILD MERGE_13406
+PARENT MERGE_13406 CHILD FIT_13406
+
+# ---- run 13520 (catIII, 40 partitions)
+JOB FILL_13520 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13520 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13520.txt" flavour="workday" force="0"
+RETRY FILL_13520 2
+JOB MERGE_13520 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13520 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13520.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13520.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13520 2
+JOB FIT_13520 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13520 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13520.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13520 2
+PARENT FILL_13520 CHILD MERGE_13520
+PARENT MERGE_13520 CHILD FIT_13520
+
+# ---- run 13694 (catIII, 40 partitions)
+JOB FILL_13694 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13694 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13694.txt" flavour="workday" force="0"
+RETRY FILL_13694 2
+JOB MERGE_13694 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13694 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13694.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13694.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13694 2
+JOB FIT_13694 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13694 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13694.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13694 2
+PARENT FILL_13694 CHILD MERGE_13694
+PARENT MERGE_13694 CHILD FIT_13694
+
+# ---- run 13845 (catIII, 40 partitions)
+JOB FILL_13845 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fill.sub
+VARS FILL_13845 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13845.txt" flavour="workday" force="0"
+RETRY FILL_13845 2
+JOB MERGE_13845 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_merge.sub
+VARS MERGE_13845 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13845.txt" expected_args="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_partitions_13845.txt" flavour="workday" force="0" delete_parts="0"
+RETRY MERGE_13845 2
+JOB FIT_13845 /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/tw_fit.sub
+VARS FIT_13845 args_file="/afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/TW/dags/catIII_2026_top10/args_run_13845.txt" flavour="workday" force="0" n_boot="100" extra=""
+RETRY FIT_13845 2
+PARENT FILL_13845 CHILD MERGE_13845
+PARENT MERGE_13845 CHILD FIT_13845
