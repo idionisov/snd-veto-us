@@ -1,0 +1,10 @@
+5052 0 catI
+5052 1 catI
+5052 2 catI
+5052 3 catI
+5052 4 catI
+5052 5 catI
+5052 6 catI
+5052 7 catI
+5052 8 catI
+5052 9 catI
