@@ -1,0 +1,35 @@
+# ==============================================================================
+# HTCondor submit file: SciFi-vs-DS reference-time offset, one partition (50k events) per job
+#   condor_submit scifi_offset.sub                              (all 2022+2023 runs, args_scifi_offset_all.txt)
+#   condor_submit scifi_offset.sub args_file=$PWD/other_args.txt
+# Output: /eos/user/i/idioniso/Timing/scifi_ds_offset_parts/run<RUN>/part_<P>.json
+# ==============================================================================
+base_dir                = /afs/cern.ch/work/i/idioniso/snd-veto-us/htcondor/scifiOffset
+initialdir              = $(base_dir)
+
+flavour                 = $(flavour:longlunch)
+args_file               = $(args_file:$(base_dir)/args_scifi_offset_all.txt)
+out_base                = $(out_base:/eos/user/i/idioniso/Timing/scifi_ds_offset_parts)
+
+executable              = $(base_dir)/run_scifi_offset_worker.sh
+arguments               = $(run) $(partition) $(year) $(out_base)
+environment             = "FORCE=$(force:0) NEV=$(nev:50000)"
+
+output                  = $(base_dir)/out/sfoff_run$(run)_part$(partition)_$(ClusterId)_$(ProcId).out
+error                   = $(base_dir)/err/sfoff_run$(run)_part$(partition)_$(ClusterId)_$(ProcId).err
+log                     = $(base_dir)/log/sfoff_$(ClusterId).log
+
+getenv                  = False
+notification            = Never
+requirements            = (OpSysAndVer =?= "AlmaLinux9")
+
++JobFlavour             = "$(flavour)"
++AccountingGroup        = "group_u_SNDLHC.users"
+MY.JobRequiresAFS       = True
+
+request_cpus            = 1
+request_memory          = 4GB
+request_disk            = 2GB
+max_retries             = 2
+
+queue run, partition, year from $(args_file)

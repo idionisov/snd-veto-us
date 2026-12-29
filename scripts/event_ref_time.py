@@ -158,6 +158,22 @@ def parse_args():
         help="Detector category (catI, catII, catIII, or auto; default: auto)"
     )
     parser.add_argument(
+        "--auto-windows",
+        dest="auto_windows",
+        action="store_true",
+        default=False,
+        help="Ignore the reference-time windows file: select matched muons with wide windows, find the tsf0 and tds0 peaks "
+             "in the matched sample itself and keep events within +-AUTO_HALF_WIDTH ns of each peak (for runs without "
+             "ref_times windows)"
+    )
+    parser.add_argument(
+        "--auto-half-width",
+        dest="auto_half_width",
+        type=float,
+        default=1.2,
+        help="Half width [ns] of the windows around the tsf0/tds0 peaks for --auto-windows (default: 1.2)"
+    )
+    parser.add_argument(
         "--worker",
         dest="worker",
         action="store_true",
@@ -399,6 +415,11 @@ def run_single_run(run_nr, args):
             sf_t_min, sf_t_max = 0.5, 4.0
             ds_t_min, ds_t_max = 14.5, 21.0
         print(f"[INFO] [Run {run_nr}] Fallback Category {cat_in} Windows: SF=[{sf_t_min:.3f}, {sf_t_max:.3f}] ns, DS=[{ds_t_min:.3f}, {ds_t_max:.3f}] ns")
+
+    if getattr(args, "auto_windows", False):
+        sf_t_min, sf_t_max = -20.0, 20.0
+        ds_t_min, ds_t_max = -10.0, 30.0
+        print(f"[INFO] [Run {run_nr}] --auto-windows: wide selection, windows are set from the matched-muon peaks after the loop")
 
     # 2. Check for pre-existing run file in ref_runs_dir
     orig_ds, orig_sf = None, None
@@ -842,6 +863,40 @@ def run_single_run(run_nr, args):
 
     print(f"\n[INFO] [Run {run_nr}] Finished loop! Clean matched muon events with valid reference times: {len(matched_records):,}")
 
+    auto_win_info = None
+    if getattr(args, "auto_windows", False) and matched_records:
+        def _peak(vals, lo, hi, half):
+            vals = np.asarray(vals)
+            h, edges = np.histogram(vals, bins=int(round((hi - lo) / 0.1)), range=(lo, hi))
+            hs = np.convolve(h, np.ones(5) / 5.0, mode="same")
+            mu = 0.5 * (edges[np.argmax(hs)] + edges[np.argmax(hs) + 1])
+            for _ in range(3):
+                sel = vals[np.abs(vals - mu) < 0.8]
+                if len(sel) < 5:
+                    break
+                mu = float(np.median(sel))
+            return mu
+        sf_mu = _peak([r["tsf0"] for r in matched_records], -20.0, 20.0, args.auto_half_width)
+        ds_mu = _peak([r["tds0"] for r in matched_records], -10.0, 30.0, args.auto_half_width)
+        hw = args.auto_half_width
+        sf_t_min, sf_t_max = sf_mu - hw, sf_mu + hw
+        ds_t_min, ds_t_max = ds_mu - hw, ds_mu + hw
+        n_wide = len(matched_records)
+        matched_records = [r for r in matched_records
+                           if sf_t_min <= r["tsf0"] <= sf_t_max and ds_t_min <= r["tds0"] <= ds_t_max]
+        for h in (h_tds0, h_tsf0, h_dt_obs, h_tof, h_shift, h2_tds_vs_tsf, h2_shift_vs_dz, p_shift_vs_dz, h2_shift_vs_slope):
+            h.Reset()
+        for r in matched_records:
+            h_tds0.Fill(r["tds0"]); h_tsf0.Fill(r["tsf0"]); h_dt_obs.Fill(r["dt_obs"])
+            h_tof.Fill(r["tof_muon"]); h_shift.Fill(r["shift"])
+            h2_tds_vs_tsf.Fill(r["tsf0"], r["tds0"])
+            h2_shift_vs_dz.Fill(r["delta_z"], r["shift"]); p_shift_vs_dz.Fill(r["delta_z"], r["shift"])
+            h2_shift_vs_slope.Fill(r["slope"], r["shift"])
+        auto_win_info = {"sf_mu": round(sf_mu, 3), "ds_mu": round(ds_mu, 3), "half_width": hw,
+                         "n_wide": n_wide, "n_in_window": len(matched_records)}
+        print(f"[INFO] [Run {run_nr}] auto windows: SF {sf_mu:.3f}+-{hw}, DS {ds_mu:.3f}+-{hw}; "
+              f"{len(matched_records)}/{n_wide} matched muons kept")
+
     # Gaussian fit to inter-system shift distribution
     fit_res = fit_gaussian_iterative(h_shift, n_sigma=2.0)
 
@@ -900,6 +955,7 @@ def run_single_run(run_nr, args):
     c_shift.Update()
 
     # Move stats box if generated, or draw dedicated fit info pave
+    pave = None
     st = h_shift.FindObject("stats")
     if st:
         st.SetX1NDC(0.60)
@@ -980,8 +1036,9 @@ def run_single_run(run_nr, args):
     h_shift.Draw("HIST")
     if fit_res and "func" in fit_res:
         fit_res["func"].Draw("SAME")
-    pave_ov = pave.Clone("pave_overview")
-    pave_ov.Draw("SAME")
+    if pave is not None:
+        pave_ov = pave.Clone("pave_overview")
+        pave_ov.Draw("SAME")
 
     if args.plot_dir:
         os.makedirs(args.plot_dir, exist_ok=True)
@@ -1080,6 +1137,8 @@ def run_single_run(run_nr, args):
         "n_matched_muons": len(matched_records),
         "output_file": output_file
     }
+    if auto_win_info:
+        result_dict["auto_windows"] = auto_win_info
 
     # Write summary json alongside output_file
     if output_file.endswith(".root"):
