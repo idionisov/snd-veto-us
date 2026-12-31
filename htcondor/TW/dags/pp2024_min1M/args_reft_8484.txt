@@ -1,0 +1,8 @@
+8484 0 catIII
+8484 1 catIII
+8484 2 catIII
+8484 3 catIII
+8484 4 catIII
+8484 5 catIII
+8484 6 catIII
+8484 7 catIII
